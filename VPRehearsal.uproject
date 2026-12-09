@@ -168,7 +168,12 @@
 		},
 		{
 			"Name": "PICOController",
-			"Enabled": true
+			"Enabled": true,
+			"SupportedTargetPlatforms": [
+				"Win64",
+				"Linux",
+				"Android"
+			]
 		},
 		{
 			"Name": "CineCameraSceneCapture",
