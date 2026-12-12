@@ -1,0 +1,331 @@
+"""Editor controls for the rehearsal stage and its VR Preview."""
+
+import math
+import time
+from dataclasses import dataclass
+
+import unreal
+
+
+WIDGET = "/Game/Developers/SZA/VPStage/Tools/EUW_YY_PreviewQuality"
+QUALITY_ACTOR_CLASS = (
+    "/Game/Developers/SZA/VPStage/LED/BP_YY_VRPreviewQuality.BP_YY_VRPreviewQuality_C"
+)
+RIG_PACKAGE = "/Game/Developers/SZA/VPStage/LED/YY_LED_Rig"
+TOOLS_MENU = "LevelEditor.MainMenu.Tools"
+MENU_NAME = "VPRehearsalPreviewQuality"
+AA_OPTIONS = {"关闭": 0, "FXAA": 1, "TAA": 2, "TSR": 4}
+MONITOR_WIDTHS = (480, 640, 960, 1280, 1600)
+
+_panel = None
+_restore_callback = None
+
+
+@dataclass(frozen=True)
+class PreviewSettings:
+    headset_percent: int
+    anti_aliasing: str
+    wall_percent: int
+    monitor_width: int
+
+    def validate(self):
+        if not 50 <= self.headset_percent <= 120:
+            raise ValueError("头显渲染比例请输入 50 至 120。")
+        if not 10 <= self.wall_percent <= 35:
+            raise ValueError("弧屏预览比例请输入 10 至 35。")
+        if self.anti_aliasing not in AA_OPTIONS or self.monitor_width not in MONITOR_WIDTHS:
+            raise ValueError("请从菜单选择抗锯齿方式和侧屏分辨率。")
+
+
+PRESETS = {
+    "流畅": PreviewSettings(65, "TAA", 16, 480),
+    "均衡": PreviewSettings(80, "TAA", 25, 960),
+    "清晰": PreviewSettings(100, "TSR", 30, 1280),
+}
+
+
+def _find_stage():
+    subsystem = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem)
+    game_world = subsystem.get_game_world()
+    world = game_world or subsystem.get_editor_world()
+    if world is None:
+        raise ValueError("请先打开预演关卡 YuYan_Total。")
+    if game_world and not unreal.HeadMountedDisplayFunctionLibrary.is_head_mounted_display_enabled():
+        raise ValueError("请退出普通播放，或从 VR Preview 调整这些设置。")
+    stage = next(
+        (a for a in unreal.GameplayStatics.get_all_actors_of_class(world, unreal.DisplayClusterRootActor)
+         if a.get_actor_label() == "YY_LED_Screen"),
+        None,
+    )
+    camera = next(
+        (a for a in unreal.GameplayStatics.get_all_actors_of_class(world, unreal.CineCameraActor)
+         if a.get_actor_label() == "YY_LED_CineCamera"),
+        None,
+    )
+    quality_class = unreal.load_class(None, QUALITY_ACTOR_CLASS)
+    quality = unreal.GameplayStatics.get_actor_of_class(world, quality_class) if quality_class else None
+    capture = camera.get_component_by_class(unreal.CineCaptureComponent2D) if camera else None
+    if not (stage and quality and capture and capture.get_editor_property("texture_target")):
+        raise ValueError("当前关卡缺少预演弧屏、侧屏或 VR 品质控制器。请打开 YuYan_Total。")
+    return world, bool(game_world), stage, quality, camera, capture
+
+
+def read_settings():
+    _, in_vr, stage, quality, _, capture = _find_stage()
+    if in_vr and quality.get_editor_property("QualityApplied"):
+        aa = unreal.SystemLibrary.get_console_variable_int_value("r.AntiAliasingMethod")
+        headset = round(unreal.SystemLibrary.get_console_variable_float_value("r.ScreenPercentage"))
+    else:
+        aa = int(quality.get_editor_property("VRAntiAliasingCommand").split()[-1])
+        headset = int(quality.get_editor_property("VRScreenPercentageCommand").split()[-1])
+    return PreviewSettings(
+        headset,
+        next((label for label, value in AA_OPTIONS.items() if value == aa), "TAA"),
+        round(stage.get_editor_property("preview_render_target_ratio_mult") * 100),
+        capture.get_editor_property("render_target_highest_dimension"),
+    )
+
+
+def apply_settings(settings, save=False):
+    settings.validate()
+    world, in_vr, stage, quality, camera, capture = _find_stage()
+    if in_vr and save:
+        raise ValueError("请退出 VR Preview 后再保存为关卡默认。")
+    command_screen = f"r.ScreenPercentage {settings.headset_percent}"
+    command_aa = f"r.AntiAliasingMethod {AA_OPTIONS[settings.anti_aliasing]}"
+    quiet = unreal.PropertyAccessChangeNotifyMode.NEVER
+    target = capture.get_editor_property("texture_target")
+    sensor = camera.get_cine_camera_component().get_editor_property("filmback")
+    width = settings.monitor_width
+    height = math.floor(width * sensor.sensor_height / sensor.sensor_width + 0.0001)
+    if not in_vr:
+        package = stage.get_outer().get_outer().get_outer()
+        if package.get_name() != RIG_PACKAGE:
+            raise ValueError("当前弧屏不在预演 Rig 子关卡中。")
+        with unreal.ScopedEditorTransaction("Adjust VP Preview Quality"):
+            for obj in (stage, quality, camera, capture, target):
+                obj.modify()
+            stage.set_editor_property("preview_max_texture_dimension", 4096, quiet)
+            stage.set_editor_property("preview_render_target_ratio_mult", settings.wall_percent / 100, quiet)
+            capture.set_editor_property("render_target_highest_dimension", width, quiet)
+            quality.set_editor_property("VRScreenPercentageCommand", command_screen, quiet)
+            quality.set_editor_property("VRAntiAliasingCommand", command_aa, quiet)
+            target.set_editor_property("size_x", width)
+            target.set_editor_property("size_y", height)
+        if save:
+            if not unreal.EditorAssetLibrary.save_loaded_asset(target, False):
+                raise ValueError("侧屏纹理保存失败，调整仍在编辑器中。")
+            if not unreal.EditorLoadingAndSavingUtils.save_packages([package], False):
+                raise ValueError("预演 Rig 保存失败，调整仍在编辑器中。")
+        return "已保存为关卡默认。" if save else "已应用。头显参数将在下次进入 VR Preview 时生效。"
+
+    stage.set_editor_property("preview_max_texture_dimension", 4096, quiet)
+    stage.set_editor_property("preview_render_target_ratio_mult", settings.wall_percent / 100, quiet)
+    capture.set_editor_property("render_target_highest_dimension", width, quiet)
+    quality.set_editor_property("VRScreenPercentageCommand", command_screen, quiet)
+    quality.set_editor_property("VRAntiAliasingCommand", command_aa, quiet)
+    if quality.get_editor_property("QualityApplied"):
+        unreal.SystemLibrary.execute_console_command(world, command_screen)
+        unreal.SystemLibrary.execute_console_command(world, command_aa)
+    return "已应用到本次 VR Preview。"
+
+
+class PreviewPanel:
+    def __init__(self, widget):
+        self.widget = widget
+        host = widget.get_editor_property("SettingsHost")
+        host.clear_children()
+        self.body = unreal.new_object(unreal.VerticalBox, outer=host)
+        host.add_child(self.body).set_padding(unreal.Margin(18, 14, 18, 16))
+
+        title = self._text("虚拍预览清晰度", size=19)
+        self._add(title, 12)
+        presets = self._row()
+        for name, settings in PRESETS.items():
+            self._button(presets, name, self._preset_action(settings))
+
+        self.headset = self._number("头显渲染比例 (%)", 50, 120)
+        self.aa = self._choice("头显抗锯齿", tuple(AA_OPTIONS))
+        self.wall = self._number("弧屏预览比例 (%)", 10, 35)
+        self.monitor = self._choice("侧屏采集分辨率", tuple(self._monitor_label(w) for w in MONITOR_WIDTHS))
+
+        actions = self._row()
+        self._button(actions, "应用", self.apply)
+        self._button(actions, "保存为关卡默认", self.save)
+        self._button(actions, "读取当前", self.refresh)
+        self.status = self._text("", size=11)
+        self.status.set_auto_wrap_text(True)
+        self._add(self.status, 8)
+        self.refresh()
+
+    def _text(self, value, size=12):
+        text = unreal.new_object(unreal.TextBlock, outer=self.body)
+        text.set_text(value)
+        font = text.get_editor_property("font")
+        font.set_editor_property("size", float(size))
+        text.set_font(font)
+        return text
+
+    def _add(self, widget, bottom):
+        self.body.add_child(widget).set_padding(unreal.Margin(0, 0, 0, bottom))
+
+    def _row(self):
+        row = unreal.new_object(unreal.HorizontalBox, outer=self.body)
+        self._add(row, 12)
+        return row
+
+    def _button(self, row, caption, action):
+        control = unreal.new_object(unreal.Button, outer=self.body)
+        label = self._text(caption)
+        label.set_color_and_opacity(unreal.SlateColor(specified_color=unreal.LinearColor(0.08, 0.08, 0.08, 1)))
+        control.add_child(label).set_padding(unreal.Margin(10, 5, 10, 5))
+        row.add_child(control).set_padding(unreal.Margin(0, 0, 6, 0))
+        control.on_clicked.add_callable(action)
+
+    def _number(self, label, lo, hi):
+        self._add(self._text(label), 4)
+        control = unreal.new_object(unreal.SpinBox, outer=self.body)
+        control.set_min_value(lo)
+        control.set_max_value(hi)
+        control.set_min_slider_value(lo)
+        control.set_max_slider_value(hi)
+        control.set_editor_property("min_fractional_digits", 0)
+        control.set_editor_property("max_fractional_digits", 0)
+        control.set_editor_property("delta", 1.0)
+        control.set_foreground_color(unreal.SlateColor(specified_color=unreal.LinearColor(0.08, 0.08, 0.08, 1)))
+        self._add(control, 12)
+        return control
+
+    def _choice(self, label, options):
+        self._add(self._text(label), 4)
+        control = unreal.new_object(unreal.ComboBoxString, outer=self.body)
+        for option in options:
+            control.add_option(option)
+        self._add(control, 12)
+        return control
+
+    @staticmethod
+    def _monitor_label(width):
+        return f"{width} × {width * 9 // 16}"
+
+    def _set_input_values(self, settings):
+        self.headset.set_value(settings.headset_percent)
+        self.aa.set_selected_option(settings.anti_aliasing)
+        self.wall.set_value(settings.wall_percent)
+        self.monitor.set_selected_option(self._monitor_label(settings.monitor_width))
+
+    def _load_preset(self, settings):
+        self._set_input_values(settings)
+        self.status.set_text("已选中预设。点击应用查看效果。")
+
+    def _preset_action(self, settings):
+        def load_preset():
+            self._load_preset(settings)
+
+        return load_preset
+
+    def refresh(self):
+        try:
+            settings = read_settings()
+            self._set_input_values(settings)
+            self.status.set_text("已读取当前设置。")
+        except Exception as error:
+            self._show_error(error)
+
+    def apply(self):
+        self._apply(save=False)
+
+    def save(self):
+        self._apply(save=True)
+
+    def _apply(self, save):
+        try:
+            settings = PreviewSettings(
+                round(self.headset.get_value()),
+                self.aa.get_selected_option(),
+                round(self.wall.get_value()),
+                int(self.monitor.get_selected_option().split()[0]),
+            )
+            self.status.set_text(apply_settings(settings, save))
+        except Exception as error:
+            self._show_error(error)
+
+    def _show_error(self, error):
+        self.status.set_text(str(error))
+        unreal.log_warning(f"VP Preview Quality: {error}")
+
+
+def _attach(widget):
+    global _panel
+    if _panel is None or _panel.widget != widget:
+        _panel = PreviewPanel(widget)
+    return _panel
+
+
+def open_panel():
+    blueprint = unreal.load_asset(WIDGET)
+    if blueprint is None:
+        unreal.log_error("找不到虚拍预览清晰度面板资源。")
+        return
+    subsystem = unreal.get_editor_subsystem(unreal.EditorUtilitySubsystem)
+    widget = subsystem.spawn_and_register_tab(blueprint)
+    return _attach(widget)
+
+
+def _reattach_restored_tab():
+    """Bind an editor layout's restored tab after startup has created it."""
+    global _restore_callback
+    if _restore_callback is not None:
+        return
+    deadline = time.monotonic() + 12
+    next_check = time.monotonic() + 0.5
+    blueprint = unreal.load_asset(WIDGET)
+    if blueprint is None:
+        return
+
+    def on_tick(_):
+        global _restore_callback
+        nonlocal next_check
+        now = time.monotonic()
+        if now < next_check:
+            return
+        next_check = now + 0.5
+        if now >= deadline:
+            unreal.unregister_slate_post_tick_callback(_restore_callback)
+            _restore_callback = None
+            return
+        subsystem = unreal.get_editor_subsystem(unreal.EditorUtilitySubsystem)
+        widget = subsystem.find_utility_widget_from_blueprint(blueprint)
+        if widget:
+            unreal.unregister_slate_post_tick_callback(_restore_callback)
+            _restore_callback = None
+            _attach(widget)
+
+    _restore_callback = unreal.register_slate_post_tick_callback(on_tick)
+
+
+def _on_map_opened(_filename, _as_template):
+    global _panel
+    _panel = None
+    _reattach_restored_tab()
+
+
+def register_menu():
+    menus = unreal.ToolMenus.get()
+    if menus is None or not menus.is_menu_registered(TOOLS_MENU):
+        return
+    menu = menus.extend_menu(TOOLS_MENU)
+    menu.add_section("VPRehearsal", "虚拟拍摄")
+    menus.remove_entry(TOOLS_MENU, "VPRehearsal", MENU_NAME)
+    entry = unreal.ToolMenuEntry(name=MENU_NAME, type=unreal.MultiBlockType.MENU_ENTRY)
+    entry.set_label("虚拍预览清晰度")
+    entry.set_tool_tip("调整 VR、弧屏与侧屏的预览清晰度")
+    entry.set_string_command(
+        unreal.ToolMenuStringCommandType.PYTHON,
+        "",
+        "import vp_preview_quality; vp_preview_quality.open_panel()",
+    )
+    menu.add_menu_entry("VPRehearsal", entry)
+    menus.refresh_all_widgets()
+    unreal.get_editor_subsystem(unreal.LevelEditorSubsystem).on_map_opened.add_callable_unique(_on_map_opened)
+    _reattach_restored_tab()
