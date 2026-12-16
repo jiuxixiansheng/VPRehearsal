@@ -1,0 +1,1049 @@
+#include "Modules/ModuleManager.h"
+
+#include "Components/DisplayClusterPreviewShareComponent.h"
+#include "Components/StaticMeshComponent.h"
+#include "DisplayClusterRootActor.h"
+#include "Editor.h"
+#include "EditorLevelUtils.h"
+#include "Engine/LevelStreaming.h"
+#include "Engine/StaticMeshActor.h"
+#include "Engine/Selection.h"
+#include "EngineUtils.h"
+#include "Framework/Docking/TabManager.h"
+#include "Framework/Notifications/NotificationManager.h"
+#include "LevelInstance/LevelInstanceActor.h"
+#include "GameFramework/WorldSettings.h"
+#include "Containers/Ticker.h"
+#include "DisplayClusterConfigurationTypes.h"
+#include "LevelInstance/LevelInstanceSubsystem.h"
+#include "LevelUtils.h"
+#include "Misc/AutomationTest.h"
+#include "ScopedTransaction.h"
+#include "ToolMenus.h"
+#include "Widgets/Docking/SDockTab.h"
+#include "Widgets/Input/SButton.h"
+#include "Widgets/Layout/SBox.h"
+#include "Widgets/Notifications/SNotificationList.h"
+#include "Widgets/SBoxPanel.h"
+#include "Widgets/Text/STextBlock.h"
+
+#define LOCTEXT_NAMESPACE "VPForegroundEditor"
+
+namespace VPForeground
+{
+constexpr int32 SlotCount = 4;
+const FName TabName(TEXT("VPForegroundEditor"));
+const FName StudioTag(TEXT("VPForeground.StudioScreen"));
+const FString PosePrefix(TEXT("VPForeground.Pose."));
+const FString InstancePrefix(TEXT("VPForeground.Instance."));
+const FString ScreenPrefix(TEXT("VPForeground.Screen."));
+
+FName SlotTag(const FString& Prefix, int32 Slot)
+{
+    return FName(*(Prefix + FString::FromInt(Slot)));
+}
+
+FString SlotPosePrefix(int32 Slot)
+{
+    return PosePrefix + FString::FromInt(Slot) + TEXT(":");
+}
+
+void Report(const FString& Message, bool bSuccess = false)
+{
+    FNotificationInfo Info(FText::FromString(Message));
+    Info.ExpireDuration = bSuccess ? 4.0f : 8.0f;
+    if (const TSharedPtr<SNotificationItem> Item = FSlateNotificationManager::Get().AddNotification(Info))
+    {
+        Item->SetCompletionState(bSuccess ? SNotificationItem::CS_Success : SNotificationItem::CS_Fail);
+    }
+}
+
+UWorld* GetWorld()
+{
+    if (!GEditor || GEditor->PlayWorld)
+    {
+        return nullptr;
+    }
+    return GEditor->GetEditorWorldContext().World();
+}
+
+TArray<AActor*> SelectedActors()
+{
+    TArray<AActor*> Actors;
+    for (FSelectionIterator It(*GEditor->GetSelectedActors()); It; ++It)
+    {
+        if (AActor* Actor = Cast<AActor>(*It))
+        {
+            Actors.Add(Actor);
+        }
+    }
+    return Actors;
+}
+
+template<typename ActorType, typename Predicate>
+TArray<ActorType*> FindActors(UWorld* World, Predicate Matches)
+{
+    TArray<ActorType*> Result;
+    for (TActorIterator<ActorType> It(World, ActorType::StaticClass(), EActorIteratorFlags::SkipPendingKill); It; ++It)
+    {
+        if (Matches(*It))
+        {
+            Result.Add(*It);
+        }
+    }
+    return Result;
+}
+
+ALevelInstance* FindInstance(UWorld* World, int32 Slot)
+{
+    const FName Tag = SlotTag(InstancePrefix, Slot);
+    auto Instances = FindActors<ALevelInstance>(World, [Tag](const ALevelInstance* Actor)
+    {
+        return Actor->ActorHasTag(Tag);
+    });
+    if (Slot == 1 && Instances.IsEmpty())
+    {
+        Instances = FindActors<ALevelInstance>(World, [](const ALevelInstance* Actor)
+        {
+            return Actor->GetWorldAsset().ToSoftObjectPath().GetLongPackageName() == TEXT("/Game/Maps/L_MansLab_Master")
+                && !Actor->ActorHasTag(SlotTag(InstancePrefix, 2))
+                && !Actor->ActorHasTag(SlotTag(InstancePrefix, 3))
+                && !Actor->ActorHasTag(SlotTag(InstancePrefix, 4));
+        });
+    }
+    return Instances.Num() == 1 ? Instances[0] : nullptr;
+}
+
+ADisplayClusterRootActor* FindStudioScreen(UWorld* World)
+{
+    auto Screens = FindActors<ADisplayClusterRootActor>(World, [](const ADisplayClusterRootActor* Actor)
+    {
+        return Actor->ActorHasTag(StudioTag);
+    });
+    if (Screens.IsEmpty())
+    {
+        Screens = FindActors<ADisplayClusterRootActor>(World, [](const ADisplayClusterRootActor* Actor)
+        {
+            return Actor->GetActorLabel() == TEXT("YY_LED_Screen");
+        });
+    }
+    return Screens.Num() == 1 ? Screens[0] : nullptr;
+}
+
+bool IsInInstance(ULevelInstanceSubsystem& Subsystem, const AActor& Actor, const ALevelInstance& Instance)
+{
+    bool bFound = false;
+    Subsystem.ForEachLevelInstanceAncestors(&Actor, [&](const ILevelInstanceInterface* Owner)
+    {
+        bFound = Owner == &Instance;
+        return !bFound;
+    });
+    return bFound;
+}
+
+// An ordinary streaming level is identified by its map package, even while hidden.
+FString LevelPrefix(int32 Slot)
+{
+    return FString::Printf(TEXT("VPForeground.Level.%d:"), Slot);
+}
+
+FName BoundPackage(UWorld* World, int32 Slot)
+{
+    const FString Prefix = LevelPrefix(Slot);
+    for (FName Tag : World->GetWorldSettings()->Tags)
+    {
+        const FString Value = Tag.ToString();
+        if (Value.StartsWith(Prefix))
+        {
+            return FName(*Value.RightChop(Prefix.Len()));
+        }
+    }
+    return NAME_None;
+}
+
+struct FContentScene
+{
+    ULevel* Level = nullptr;
+    ULevelStreaming* Host = nullptr;
+    ALevelInstance* Instance = nullptr;
+};
+
+FContentScene ResolveScene(UWorld* World, int32 Slot)
+{
+    FContentScene Scene;
+    const FName Package = BoundPackage(World, Slot);
+    if (!Package.IsNone())
+    {
+        for (ULevelStreaming* Stream : World->GetStreamingLevels())
+        {
+            if (Stream && Stream->GetWorldAssetPackageFName() == Package)
+            {
+                Scene.Host = Stream;
+                Scene.Level = Stream->GetLoadedLevel();
+                break;
+            }
+        }
+        return Scene;
+    }
+    Scene.Instance = FindInstance(World, Slot);
+    if (Scene.Instance)
+    {
+        Scene.Level = World->GetSubsystem<ULevelInstanceSubsystem>()->GetLevelInstanceLevel(Scene.Instance);
+        Scene.Host = FLevelUtils::FindStreamingLevel(Scene.Instance->GetLevel());
+    }
+    return Scene;
+}
+
+ADisplayClusterRootActor* FindContentScreen(UWorld* World, const FContentScene& Scene,
+    ADisplayClusterRootActor* Studio, int32 Slot)
+{
+    const FName Tag = SlotTag(ScreenPrefix, Slot);
+    auto Screens = FindActors<ADisplayClusterRootActor>(World, [Tag](const ADisplayClusterRootActor* Actor)
+    {
+        return Actor->ActorHasTag(Tag);
+    });
+    if (Screens.IsEmpty() && Scene.Level)
+    {
+        for (AActor* Actor : Scene.Level->Actors)
+        {
+            if (auto* Screen = Cast<ADisplayClusterRootActor>(Actor); IsValid(Screen) && Screen != Studio)
+            {
+                Screens.Add(Screen);
+            }
+        }
+    }
+    if (Screens.IsEmpty() && Studio)
+    {
+        // YuYan stores its shared remote render origin separately from the content geometry.
+        const auto* Share = Studio->FindComponentByClass<UDisplayClusterPreviewShareComponent>();
+        if (Share && Share->Mode == EDisplayClusterPreviewShareMode::PullActor)
+        {
+            auto* Source = Share->SourceNDisplayActor.Get();
+            if (IsValid(Source) && Source->GetWorld() == World && Source != Studio)
+            {
+                return Source;
+            }
+        }
+    }
+    return Screens.Num() == 1 ? Screens[0] : nullptr;
+}
+
+FString LinkPrefix(int32 Slot)
+{
+    return FString::Printf(TEXT("VPForeground.Source.%d:"), Slot);
+}
+
+FGuid SourceId(const AActor& Actor, int32 Slot)
+{
+    FGuid Id;
+    const FString Prefix = LinkPrefix(Slot);
+    for (FName Tag : Actor.Tags)
+    {
+        const FString Value = Tag.ToString();
+        if (Value.StartsWith(Prefix) && FGuid::ParseExact(Value.RightChop(Prefix.Len()), EGuidFormats::Digits, Id))
+        {
+            return Id;
+        }
+    }
+    return {};
+}
+
+TOptional<FTransform> ReadSourcePose(const AActor& Actor, int32 Slot)
+{
+    const FString Prefix = SlotPosePrefix(Slot);
+    for (const FName Tag : Actor.Tags)
+    {
+        const FString Value = Tag.ToString();
+        if (Value.StartsWith(Prefix))
+        {
+            FTransform Pose;
+            if (Pose.InitFromString(Value.RightChop(Prefix.Len())) && !Pose.ContainsNaN())
+            {
+                return Pose;
+            }
+        }
+    }
+    return {};
+}
+
+FTransform ToStudio(const FTransform& PoseInInstance, const FTransform& InstanceTransform,
+    FTransform ContentFrame, FTransform StudioFrame)
+{
+    const FTransform SourcePose = PoseInInstance * InstanceTransform;
+    ContentFrame.RemoveScaling();
+    StudioFrame.RemoveScaling();
+    return SourcePose.GetRelativeTransform(ContentFrame) * StudioFrame;
+}
+
+void UpdateTransform(AActor& Actor, const FTransform& Transform)
+{
+    if (Actor.GetActorTransform().Equals(Transform, 0.00001))
+    {
+        return;
+    }
+    Actor.Modify();
+    if (USceneComponent* Root = Actor.GetRootComponent())
+    {
+        Root->Modify();
+    }
+    Actor.SetActorTransform(Transform, false, nullptr, ETeleportType::TeleportPhysics);
+    Actor.PostEditMove(true);
+    Actor.MarkPackageDirty();
+}
+
+void SetTag(AActor& Actor, FName Tag, bool bEnabled)
+{
+    if (Actor.ActorHasTag(Tag) == bEnabled)
+    {
+        return;
+    }
+    Actor.Modify();
+    if (bEnabled)
+    {
+        Actor.Tags.Add(Tag);
+    }
+    else
+    {
+        Actor.Tags.Remove(Tag);
+    }
+    Actor.MarkPackageDirty();
+}
+
+TArray<AActor*> StudioProps(UWorld* World, int32 Slot)
+{
+    TArray<AActor*> Result;
+    for (AActor* Actor : World->PersistentLevel->Actors)
+    {
+        if (IsValid(Actor) && !Actor->Tags.IsEmpty()
+            && (SourceId(*Actor, Slot).IsValid() || ReadSourcePose(*Actor, Slot).IsSet()))
+        {
+            Result.Add(Actor);
+        }
+    }
+    return Result;
+}
+
+// Only remove session exclusions that this plugin added. The user's saved Hide List remains independent.
+using FHiddenActors = TMap<TWeakObjectPtr<UDisplayClusterConfigurationData>, TSet<TSoftObjectPtr<AActor>>>;
+
+void ApplyExclusions(FHiddenActors& Owned, const FHiddenActors& Desired)
+{
+    for (auto& Entry : Owned)
+    {
+        if (auto* Config = Entry.Key.Get())
+        {
+            const auto* Keep = Desired.Find(Entry.Key);
+            for (const auto& Ref : Entry.Value)
+            {
+                if (!Keep || !Keep->Contains(Ref))
+                {
+                    Config->StageSettings.HideList.AutoAddedActors.Remove(Ref);
+                }
+            }
+        }
+    }
+    FHiddenActors Next;
+    for (const auto& Entry : Desired)
+    {
+        if (auto* Config = Entry.Key.Get())
+        {
+            auto& List = Config->StageSettings.HideList.AutoAddedActors;
+            const auto* Previous = Owned.Find(Entry.Key);
+            for (const auto& Ref : Entry.Value)
+            {
+                if (!List.Contains(Ref) || (Previous && Previous->Contains(Ref)))
+                {
+                    List.AddUnique(Ref);
+                    Next.FindOrAdd(Entry.Key).Add(Ref);
+                }
+            }
+        }
+    }
+    Owned = MoveTemp(Next);
+}
+}
+
+class FVPForegroundEditorModule final : public IModuleInterface
+{
+public:
+    void StartupModule() override
+    {
+        if (IsRunningCommandlet())
+        {
+            return;
+        }
+        TickHandle = FTSTicker::GetCoreTicker().AddTicker(
+            FTickerDelegate::CreateRaw(this, &FVPForegroundEditorModule::Tick), 0.2f);
+        FGlobalTabmanager::Get()->RegisterNomadTabSpawner(VPForeground::TabName,
+            FOnSpawnTab::CreateRaw(this, &FVPForegroundEditorModule::SpawnTab))
+            .SetDisplayName(LOCTEXT("Tab", "VP 前景工具"))
+            .SetMenuType(ETabSpawnerMenuType::Hidden);
+        UToolMenus::RegisterStartupCallback(FSimpleMulticastDelegate::FDelegate::CreateRaw(
+            this, &FVPForegroundEditorModule::RegisterMenu));
+    }
+
+    void ShutdownModule() override
+    {
+        if (!TickHandle.IsValid())
+        {
+            return;
+        }
+        FTSTicker::GetCoreTicker().RemoveTicker(TickHandle);
+        VPForeground::ApplyExclusions(OwnedExclusions, {});
+        if (Tab.IsValid())
+        {
+            Tab.Pin()->RequestCloseTab();
+        }
+        UToolMenus::UnRegisterStartupCallback(this);
+        UToolMenus::UnregisterOwner(this);
+        FGlobalTabmanager::Get()->UnregisterNomadTabSpawner(VPForeground::TabName);
+    }
+
+private:
+    friend class FVPForegroundLinkTest;
+    FTSTicker::FDelegateHandle TickHandle;
+    VPForeground::FHiddenActors OwnedExclusions;
+    TMap<TWeakObjectPtr<AActor>, FTransform> LastSourcePoses;
+    bool bUpdating = false;
+    int32 ActiveSlot = 1;
+    int32 BindingSlot = 1;
+    TWeakObjectPtr<UWorld> LastWorld;
+    TWeakPtr<SDockTab> Tab;
+
+    UWorld* GetEditingWorld()
+    {
+        UWorld* World = VPForeground::GetWorld();
+        if (!World)
+        {
+            VPForeground::Report(TEXT("请退出运行或模拟后，在主地图的编辑器里操作。"));
+            return nullptr;
+        }
+        if (LastWorld.Get() != World)
+        {
+            LastWorld = World;
+            ActiveSlot = 1;
+            BindingSlot = 1;
+        }
+        return World;
+    }
+
+    void RegisterMenu()
+    {
+        FToolMenuOwnerScoped Owner(this);
+        UToolMenu* Menu = UToolMenus::Get()->ExtendMenu("LevelEditor.MainMenu.Tools");
+        Menu->FindOrAddSection("VirtualProduction").AddMenuEntry(
+            VPForeground::TabName, LOCTEXT("Open", "VP 前景工具"),
+            LOCTEXT("OpenTip", "打开前景联动、对齐和子关卡切换工具。"), FSlateIcon(),
+            FUIAction(FExecuteAction::CreateLambda([]()
+            {
+                FGlobalTabmanager::Get()->TryInvokeTab(VPForeground::TabName);
+            })));
+    }
+
+    TSharedRef<SDockTab> SpawnTab(const FSpawnTabArgs&)
+    {
+        if (UWorld* World = VPForeground::GetWorld(); LastWorld.Get() != World)
+        {
+            LastWorld = World;
+            ActiveSlot = BindingSlot = 1;
+        }
+        const auto Switches = SNew(SHorizontalBox);
+        const auto BindingSlots = SNew(SHorizontalBox);
+        for (int32 Slot = 1; Slot <= VPForeground::SlotCount; ++Slot)
+        {
+            Switches->AddSlot().AutoWidth().Padding(0, 0, 6, 0)
+            [
+                SNew(SButton)
+                .Text_Lambda([this, Slot]()
+                {
+                    return FText::FromString(FString::Printf(TEXT("场景 %d%s"), Slot,
+                        ActiveSlot == Slot ? TEXT("  ●") : TEXT("")));
+                })
+                .OnClicked_Lambda([this, Slot]() { SwitchScene(Slot); return FReply::Handled(); })
+            ];
+            BindingSlots->AddSlot().AutoWidth().Padding(0, 0, 6, 0)
+            [
+                SNew(SButton)
+                .Text_Lambda([this, Slot]()
+                {
+                    return FText::FromString(FString::Printf(TEXT("%d%s"), Slot,
+                        BindingSlot == Slot ? TEXT("  ●") : TEXT("")));
+                })
+                .OnClicked_Lambda([this, Slot]()
+                {
+                    if (GetEditingWorld())
+                    {
+                        BindingSlot = Slot;
+                    }
+                    return FReply::Handled();
+                })
+            ];
+        }
+
+        const auto Result = SNew(SDockTab).TabRole(ETabRole::NomadTab)
+        [
+            SNew(SBox).Padding(12.f)
+            [
+                SNew(SVerticalBox)
+                + SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 8) [ Switches ]
+                + SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 4)
+                [
+                    SNew(SButton).Text(LOCTEXT("Move", "创建或更新棚内副本"))
+                    .OnClicked_Lambda([this]() { LinkSelected(); return FReply::Handled(); })
+                ]
+                + SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 14)
+                [
+                    SNew(SButton).Text(LOCTEXT("Sync", "重新对齐当前场景的棚内前景"))
+                    .OnClicked_Lambda([this]() { SyncForeground(); return FReply::Handled(); })
+                ]
+                + SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 4)
+                [
+                    SNew(STextBlock).Text(LOCTEXT("BindingSlot", "配置场景编号"))
+                ]
+                + SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 6) [ BindingSlots ]
+                + SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 4)
+                [
+                    SNew(SButton).Text(LOCTEXT("BindInstance", "绑定选中物体所在的子关卡或所选实例"))
+                    .OnClicked_Lambda([this]() { BindScene(); return FReply::Handled(); })
+                ]
+                + SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 4)
+                [
+                    SNew(SButton).Text(LOCTEXT("BindContent", "将选中的 nDisplay 设为此编号的远端屏"))
+                    .OnClicked_Lambda([this]() { BindScreen(false); return FReply::Handled(); })
+                ]
+                + SVerticalBox::Slot().AutoHeight()
+                [
+                    SNew(SButton).Text(LOCTEXT("BindStudio", "将选中的 nDisplay 设为摄影棚屏"))
+                    .OnClicked_Lambda([this]() { BindScreen(true); return FReply::Handled(); })
+                ]
+            ]
+        ];
+        Tab = Result;
+        return Result;
+    }
+
+    void BindScene()
+    {
+        using namespace VPForeground;
+        UWorld* World = GetEditingWorld();
+        if (!World)
+        {
+            return;
+        }
+        const auto Selection = SelectedActors();
+        if (Selection.IsEmpty() || FLevelUtils::IsLevelLocked(World->PersistentLevel))
+        {
+            Report(TEXT("请选择一个子关卡中的物体或关卡实例，主关卡需要可编辑。"));
+            return;
+        }
+        ALevelInstance* Instance = Cast<ALevelInstance>(Selection[0]);
+        ULevel* Level = Selection[0]->GetLevel();
+        auto* Stream = FLevelUtils::FindStreamingLevel(Level);
+        auto* Subsystem = World->GetSubsystem<ULevelInstanceSubsystem>();
+        auto* Studio = FindStudioScreen(World);
+        if (Subsystem->GetOwningLevelInstance(Level)
+            || (Instance && (Selection.Num() != 1 || FLevelUtils::IsLevelLocked(Instance)))
+            || (!Instance && (!Stream || (Studio && Studio->GetLevel() == Level))))
+        {
+            Report(TEXT("请在普通内容子关卡里选物体，或在实例编辑模式外选中实例本身。"));
+            return;
+        }
+        for (AActor* Actor : Selection)
+        {
+            if (Actor->GetLevel() != Level)
+            {
+                Report(TEXT("请选择同一个内容子关卡中的物体。"));
+                return;
+            }
+        }
+        const FName Package = Instance ? NAME_None : Stream->GetWorldAssetPackageFName();
+        for (int32 Slot = 1; Slot <= SlotCount; ++Slot)
+        {
+            const auto Existing = ResolveScene(World, Slot);
+            const bool bSame = Instance ? Existing.Instance == Instance : BoundPackage(World, Slot) == Package;
+            if (Slot != BindingSlot && (bSame || (Stream && Existing.Host == Stream)))
+            {
+                Report(TEXT("这个实例或子关卡已由另一个编号使用。"));
+                return;
+            }
+            if (Slot == BindingSlot && !bSame && !StudioProps(World, Slot).IsEmpty())
+            {
+                const bool bSameMap = !Instance && Existing.Instance
+                    && Existing.Instance->GetWorldAsset().ToSoftObjectPath().GetLongPackageFName() == Package;
+                if (!bSameMap)
+                {
+                    Report(TEXT("此编号已有棚内前景，请保留原来的源地图。"));
+                    return;
+                }
+            }
+        }
+        const FName Tag = SlotTag(InstancePrefix, BindingSlot);
+        const auto Previous = FindActors<ALevelInstance>(World, [Tag](const ALevelInstance* Actor)
+        {
+            return Actor->ActorHasTag(Tag);
+        });
+        for (auto* Actor : Previous)
+        {
+            if (Actor != Instance && FLevelUtils::IsLevelLocked(Actor))
+            {
+                Report(TEXT("旧的实例绑定在锁定关卡中。"));
+                return;
+            }
+        }
+        const FScopedTransaction Transaction(LOCTEXT("BindSceneTransaction", "绑定 VP 内容场景"));
+        for (auto* Actor : Previous)
+        {
+            SetTag(*Actor, Tag, Actor == Instance);
+        }
+        AWorldSettings* Settings = World->GetWorldSettings();
+        const FString Prefix = LevelPrefix(BindingSlot);
+        const FName OldPackage = BoundPackage(World, BindingSlot);
+        if (!OldPackage.IsNone() && OldPackage != Package)
+        {
+            SetTag(*Settings, FName(*(Prefix + OldPackage.ToString())), false);
+        }
+        if (Instance)
+        {
+            SetTag(*Instance, Tag, true);
+        }
+        else
+        {
+            SetTag(*Settings, FName(*(Prefix + Package.ToString())), true);
+        }
+        Report(FString::Printf(TEXT("场景 %d 已绑定到 %s"), BindingSlot,
+            Instance ? *Instance->GetActorLabel() : *Package.ToString()), true);
+    }
+
+    void BindScreen(bool bStudio)
+    {
+        using namespace VPForeground;
+        UWorld* World = GetEditingWorld();
+        if (!World)
+        {
+            return;
+        }
+        ULevelInstanceSubsystem* Subsystem = World->GetSubsystem<ULevelInstanceSubsystem>();
+        const auto Selection = SelectedActors();
+        auto* Screen = Selection.Num() == 1 ? Cast<ADisplayClusterRootActor>(Selection[0]) : nullptr;
+        if (!Subsystem || !Screen)
+        {
+            Report(TEXT("请在大纲中只选中一个 nDisplay 根 Actor。"));
+            return;
+        }
+        const FContentScene Scene = ResolveScene(World, BindingSlot);
+        if ((bStudio && Subsystem->GetParentLevelInstance(Screen))
+            || (!bStudio && (!Scene.Level || Screen == FindStudioScreen(World))))
+        {
+            Report(TEXT("请确认编号已绑定，并分别选择棚内屏和远端屏。"));
+            return;
+        }
+        // An existing render rig may put the virtual screen beside the content instance.
+        // If the screen belongs to an instance, it must belong to the designated one.
+        auto CanWrite = [Subsystem](ADisplayClusterRootActor* Candidate)
+        {
+            const ILevelInstanceInterface* Parent = Subsystem->GetParentLevelInstance(Candidate);
+            return !FLevelUtils::IsLevelLocked(Candidate) && (!Parent || Parent->IsEditing());
+        };
+        if ((!bStudio && Subsystem->GetParentLevelInstance(Screen) && (!Scene.Instance || !IsInInstance(*Subsystem, *Screen, *Scene.Instance)))
+            || !CanWrite(Screen))
+        {
+            Report(TEXT("请在对应内容实例的编辑模式下选择远端屏，或选择对应的独立渲染原点。"));
+            return;
+        }
+        const FName Tag = bStudio ? StudioTag : SlotTag(ScreenPrefix, BindingSlot);
+        auto Previous = FindActors<ADisplayClusterRootActor>(World, [Tag, Screen](const ADisplayClusterRootActor* Actor)
+        {
+            return Actor != Screen && Actor->ActorHasTag(Tag);
+        });
+        for (ADisplayClusterRootActor* Candidate : Previous)
+        {
+            if (!CanWrite(Candidate))
+            {
+                Report(TEXT("旧的屏幕绑定在锁定关卡或未进入编辑模式的实例里。请先解除锁定。"));
+                return;
+            }
+        }
+        const FScopedTransaction Transaction(LOCTEXT("BindScreenTransaction", "绑定 VP 屏幕"));
+        for (ADisplayClusterRootActor* Candidate : Previous)
+        {
+            SetTag(*Candidate, Tag, false);
+        }
+        SetTag(*Screen, Tag, true);
+        Report(FString::Printf(TEXT("屏幕已绑定：%s"), *Screen->GetActorLabel()), true);
+    }
+
+    void SwitchScene(int32 Slot)
+    {
+        using namespace VPForeground;
+        UWorld* World = GetEditingWorld();
+        if (!World)
+        {
+            return;
+        }
+        ULevelInstanceSubsystem* Subsystem = World->GetSubsystem<ULevelInstanceSubsystem>();
+        const FContentScene Target = ResolveScene(World, Slot);
+        if (!Target.Level && !(Target.Host && Target.Host->GetLoadedLevel()))
+        {
+            Report(FString::Printf(TEXT("请先绑定并加载场景 %d 的内容子关卡。"), Slot));
+            return;
+        }
+        if (Subsystem->GetEditingLevelInstance())
+        {
+            Report(TEXT("请先退出关卡实例的编辑模式，再切换场景。"));
+            return;
+        }
+
+        GEditor->SelectNone(false, true, false);
+        for (int32 Index = 1; Index <= SlotCount; ++Index)
+        {
+            const FContentScene Scene = ResolveScene(World, Index);
+            const bool bShow = Index == Slot;
+            if (Scene.Host && Scene.Host->GetLoadedLevel() && (bShow || Scene.Host != Target.Host))
+            {
+                UEditorLevelUtils::SetLevelVisibility(Scene.Host->GetLoadedLevel(), bShow, false,
+                    ELevelVisibilityDirtyMode::DontModify);
+            }
+            if (IsValid(Scene.Instance))
+            {
+                Scene.Instance->SetIsTemporarilyHiddenInEditor(!bShow);
+            }
+            for (AActor* Prop : StudioProps(World, Index))
+            {
+                Prop->SetIsTemporarilyHiddenInEditor(!bShow);
+            }
+        }
+        GEditor->NoteSelectionChange();
+        GEditor->RedrawLevelEditingViewports();
+        ActiveSlot = BindingSlot = Slot;
+        Report(FString::Printf(TEXT("已切换到场景 %d"), Slot), true);
+    }
+
+    bool Tick(float)
+    {
+        if (!bUpdating && !IsGarbageCollecting() && !GIsSavingPackage && !GIsTransacting && !IsEngineExitRequested())
+        {
+            if (UWorld* World = VPForeground::GetWorld(); World && World->PersistentLevel && World->GetWorldSettings())
+            {
+                Refresh(World);
+            }
+        }
+        return true;
+    }
+
+    // A change to the original prop updates its copy automatically. Screen-only changes
+    // are applied to all copies together by the explicit alignment command.
+    int32 Refresh(UWorld* World, int32 ForceSlot = 0)
+    {
+        using namespace VPForeground;
+        TGuardValue<bool> Guard(bUpdating, true);
+        FHiddenActors Desired;
+        TMap<TWeakObjectPtr<AActor>, FTransform> NextPoses;
+        int32 Aligned = 0;
+        for (int32 Slot = 1; Slot <= SlotCount; ++Slot)
+        {
+            const auto Props = StudioProps(World, Slot);
+            if (Props.IsEmpty())
+            {
+                continue;
+            }
+            const FContentScene Scene = ResolveScene(World, Slot);
+            auto* Studio = FindStudioScreen(World);
+            auto* Content = FindContentScreen(World, Scene, Studio, Slot);
+            if (!Scene.Level || !Studio || !Content || Studio == Content)
+            {
+                continue;
+            }
+            TMap<FGuid, AActor*> Sources;
+            for (AActor* Actor : Scene.Level->Actors)
+            {
+                if (IsValid(Actor) && Actor->GetActorGuid().IsValid())
+                {
+                    Sources.Add(Actor->GetActorGuid(), Actor);
+                }
+            }
+            for (AActor* Prop : Props)
+            {
+                const FGuid Id = SourceId(*Prop, Slot);
+                AActor* Source = Sources.FindRef(Id);
+                for (auto* Screen : { Studio, Content })
+                {
+                    if (auto* Config = Screen->GetConfigData())
+                    {
+                        auto& Hidden = Desired.FindOrAdd(Config);
+                        Hidden.Add(Prop);
+                        if (Source)
+                        {
+                            Hidden.Add(Source);
+                        }
+                    }
+                }
+                if (!Scene.Level->bIsVisible || FLevelUtils::IsLevelLocked(Prop))
+                {
+                    continue;
+                }
+                FTransform Pose;
+                if (Source)
+                {
+                    Pose = Source->GetActorTransform();
+                    NextPoses.Add(Prop, Pose);
+                    const FTransform* Last = LastSourcePoses.Find(Prop);
+                    if (ForceSlot != Slot && Last && Last->Equals(Pose, 0.00001))
+                    {
+                        continue;
+                    }
+                }
+                else
+                {
+                    // Version 1 moved the original out of the instance and kept its starting transform.
+                    const auto Original = ReadSourcePose(*Prop, Slot);
+                    if (!Original.IsSet() || !Scene.Instance || ForceSlot != Slot)
+                    {
+                        continue;
+                    }
+                    Pose = Original.GetValue() * Scene.Instance->GetActorTransform();
+                }
+                const FTransform Target = ToStudio(Pose, FTransform::Identity,
+                    Content->GetActorTransform(), Studio->GetActorTransform());
+                UpdateTransform(*Prop, Target);
+                if (Slot == ForceSlot)
+                {
+                    ++Aligned;
+                }
+            }
+        }
+        LastSourcePoses = MoveTemp(NextPoses);
+        ApplyExclusions(OwnedExclusions, Desired);
+        return Aligned;
+    }
+
+    void LinkSelected()
+    {
+        using namespace VPForeground;
+        UWorld* World = GetEditingWorld();
+        if (!World)
+        {
+            return;
+        }
+        const FContentScene Scene = ResolveScene(World, ActiveSlot);
+        auto* Studio = FindStudioScreen(World);
+        auto* Content = FindContentScreen(World, Scene, Studio, ActiveSlot);
+        if (!Scene.Level || !Scene.Level->bIsVisible || !Studio || !Content || Studio == Content
+            || !Studio->GetConfigData() || !Content->GetConfigData())
+        {
+            Report(TEXT("请检查当前内容子关卡的可见性及两端的 nDisplay 绑定。"));
+            return;
+        }
+        if (Scene.Instance && !World->GetSubsystem<ULevelInstanceSubsystem>()->IsEditingLevelInstance(Scene.Instance))
+        {
+            Report(TEXT("请进入 Edit Level Instance 选择内部道具。普通子关卡可直接选择。"));
+            return;
+        }
+        const auto Selection = SelectedActors();
+        if (Selection.IsEmpty() || FLevelUtils::IsLevelLocked(World->PersistentLevel))
+        {
+            Report(TEXT("请选中要添加的道具，并确认摄影棚主关卡可编辑。"));
+            return;
+        }
+        for (AActor* Actor : Selection)
+        {
+            TInlineComponentArray<UStaticMeshComponent*> Meshes(Actor);
+            const bool bHasMesh = Meshes.ContainsByPredicate([](const UStaticMeshComponent* Mesh)
+            {
+                return Mesh->GetStaticMesh() != nullptr;
+            });
+            if (!bHasMesh || Actor->IsA<ADisplayClusterRootActor>() || Actor->IsA<ALevelInstance>()
+                || Actor->GetLevel() != Scene.Level || !Actor->GetActorGuid().IsValid() || FLevelUtils::IsLevelLocked(Actor))
+            {
+                Report(FString::Printf(TEXT("请在当前内容场景选择带静态网格的可编辑道具。请检查 %s。"),
+                    *Actor->GetActorLabel()));
+                return;
+            }
+        }
+
+        TGuardValue<bool> Guard(bUpdating, true);
+        const FScopedTransaction Transaction(LOCTEXT("LinkTransaction", "创建或更新 VP 棚内副本"));
+        TSet<FGuid> Existing;
+        for (AActor* Prop : StudioProps(World, ActiveSlot))
+        {
+            Existing.Add(SourceId(*Prop, ActiveSlot));
+        }
+        int32 Created = 0;
+        int32 Failed = 0;
+        for (AActor* Actor : Selection)
+        {
+            const FGuid Id = Actor->GetActorGuid();
+            if (Existing.Contains(Id))
+            {
+                continue;
+            }
+            TArray<AActor*> Copies;
+            UEditorLevelUtils::CopyActorsToLevel({Actor}, World->PersistentLevel, false, false, true, &Copies);
+            if (Copies.Num() != 1 || !IsValid(Copies[0]) || Copies[0]->GetLevel() != World->PersistentLevel)
+            {
+                ++Failed;
+                continue;
+            }
+            AActor* Prop = Copies[0];
+            Prop->DetachFromActor(FDetachmentTransformRules::KeepWorldTransform);
+            SetTag(*Prop, FName(*(LinkPrefix(ActiveSlot) + Id.ToString(EGuidFormats::Digits))), true);
+            Prop->SetActorLabel(FString::Printf(TEXT("VP_FG%d_%s"), ActiveSlot, *Actor->GetActorLabel()));
+            Prop->SetIsTemporarilyHiddenInEditor(false);
+            Existing.Add(Id);
+            ++Created;
+        }
+        GEditor->SelectNone(false, true, false);
+        for (AActor* Actor : Selection)
+        {
+            GEditor->SelectActor(Actor, true, false);
+        }
+        GEditor->NoteSelectionChange();
+        Refresh(World, ActiveSlot);
+        GEditor->RedrawLevelEditingViewports();
+        Report(FString::Printf(TEXT("场景 %d：新建 %d 个副本，更新 %d 个，失败 %d 个。"),
+            ActiveSlot, Created, Selection.Num() - Created - Failed, Failed), Failed == 0);
+    }
+
+    void SyncForeground()
+    {
+        using namespace VPForeground;
+        if (UWorld* World = GetEditingWorld())
+        {
+            const FScopedTransaction Transaction(LOCTEXT("SyncTransaction", "按远端屏重新对齐 VP 前景"));
+            const int32 Total = StudioProps(World, ActiveSlot).Num();
+            const int32 Aligned = Refresh(World, ActiveSlot);
+            GEditor->RedrawLevelEditingViewports();
+            if (Aligned != Total || Total == 0)
+            {
+                Report(FString::Printf(TEXT("已对齐 %d / %d 个副本。请检查原件、场景可见性、屏幕绑定和关卡锁。"), Aligned, Total));
+                return;
+            }
+            Report(FString::Printf(TEXT("场景 %d 已对齐 %d 个棚内道具。"), ActiveSlot, Aligned), true);
+        }
+    }
+};
+
+IMPLEMENT_MODULE(FVPForegroundEditorModule, VPForegroundEditor)
+
+#if WITH_DEV_AUTOMATION_TESTS
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVPForegroundAlignmentTest, "VP.ForegroundEditor.Alignment",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVPForegroundAlignmentTest::RunTest(const FString& Parameters)
+{
+    const FTransform Instance(FVector(100000, 0, 0));
+    const FTransform Pose(FVector(500, 100, 25));
+    const FTransform Studio(FVector(10, 20, 30));
+    FTransform Content(FVector(100200, 0, 0));
+    const auto Map = [&]() { return VPForeground::ToStudio(Pose, Instance, Content, Studio); };
+
+    TestTrue(TEXT("Initial position is relative to the corresponding screen"),
+        Map().GetLocation().Equals(FVector(310, 120, 55)));
+    Content.AddToTranslation(FVector(150, 0, 0));
+    TestTrue(TEXT("Moving only the content screen changes the studio prop's screen offset"),
+        Map().GetLocation().Equals(FVector(160, 120, 55)));
+    Content.SetRotation(FRotator(0, 90, 0).Quaternion());
+    const FTransform Rotated = Map();
+    TestTrue(TEXT("Rotating only the content screen remaps position and rotation"),
+        Rotated.GetLocation().Equals(FVector(110, -130, 55)) &&
+        Rotated.GetRotation().Equals(FRotator(0, -90, 0).Quaternion()));
+    Content.SetScale3D(FVector(3, 2, 1));
+    TestTrue(TEXT("Screen scaling leaves the prop's centimeter offset and scale unchanged"),
+        Map().Equals(Rotated));
+
+    UWorld* World = VPForeground::GetWorld();
+    if (World && World->GetOutermost()->GetName() == TEXT("/Game/VprodProject/Maps/Preview/YuYan_Total"))
+    {
+        auto* Subsystem = World->GetSubsystem<ULevelInstanceSubsystem>();
+        const auto Scene = VPForeground::ResolveScene(World, 1);
+        auto* StudioScreen = VPForeground::FindStudioScreen(World);
+        if (TestNotNull(TEXT("MansLab is bound to scene 1"), Scene.Level)
+            && TestNotNull(TEXT("The studio nDisplay is available"), StudioScreen)
+            && TestNotNull(TEXT("Level Instance subsystem is available"), Subsystem))
+        {
+            auto* ContentScreen = VPForeground::FindContentScreen(World, Scene, StudioScreen, 1);
+            TestTrue(TEXT("The remote and studio nDisplay roots are distinct"), ContentScreen && ContentScreen != StudioScreen);
+        }
+    }
+    return true;
+}
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVPForegroundLinkTest, "VP.ForegroundEditor.SublevelLink",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVPForegroundLinkTest::RunTest(const FString& Parameters)
+{
+    using namespace VPForeground;
+    // Exercise the editor commands only in the explicitly requested disposable editor session.
+    UWorld* World = VPForeground::GetWorld();
+    if (!FParse::Param(FCommandLine::Get(), TEXT("VPForegroundSmokeTest")) || !FApp::IsUnattended()
+        || !World || World->GetOutermost()->GetName() != TEXT("/Game/VprodProject/Maps/Preview/YuYan_Total"))
+    {
+        AddInfo(TEXT("Requires unattended YuYan_Total with -VPForegroundSmokeTest."));
+        return true;
+    }
+    auto& Module = FModuleManager::GetModuleChecked<FVPForegroundEditorModule>("VPForegroundEditor");
+    Module.GetEditingWorld();
+    ADisplayClusterRootActor* Studio = FindStudioScreen(World);
+    ADisplayClusterRootActor* Remote = FindContentScreen(World, ResolveScene(World, 1), Studio, 1);
+    if (!TestNotNull(TEXT("Remote nDisplay"), Remote) || !TestNotNull(TEXT("Studio nDisplay"), Studio))
+    {
+        return false;
+    }
+    ULevel* Level = Remote->GetLevel();
+    FActorSpawnParameters Spawn;
+    Spawn.OverrideLevel = Level;
+    AStaticMeshActor* Source = World->SpawnActor<AStaticMeshActor>(Spawn);
+    Source->GetStaticMeshComponent()->SetStaticMesh(LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cube.Cube")));
+    Source->SetActorLocation(Remote->GetActorLocation() + FVector(200, 50, 15));
+    GEditor->SelectNone(false, true, false);
+    GEditor->SelectActor(Source, true, true);
+    Module.BindingSlot = 4;
+    Module.BindScene();
+    Module.ActiveSlot = 4;
+    if (!TestTrue(TEXT("An ordinary sublevel binds from its selected actor"), ResolveScene(World, 4).Level == Level))
+    {
+        return false;
+    }
+    Module.LinkSelected();
+    Module.LinkSelected();
+    const auto Copies = StudioProps(World, 4);
+    if (!TestEqual(TEXT("One copy after linking twice"), Copies.Num(), 1))
+    {
+        return false;
+    }
+    AActor* Copy = Copies[0];
+    TestTrue(TEXT("Original stays in the sublevel"), IsValid(Source) && Source->GetLevel() == Level);
+    TestTrue(TEXT("Original and copy are excluded from nDisplay"),
+        Remote->GetConfigData()->StageSettings.HideList.AutoAddedActors.Contains(Source)
+        && Remote->GetConfigData()->StageSettings.HideList.AutoAddedActors.Contains(Copy));
+    const FTransform Start = Copy->GetActorTransform();
+    Source->AddActorWorldOffset(FVector(75, 30, 10));
+    Source->SetActorRotation(FRotator(0, 40, 0));
+    Module.Tick(0.2f);
+    TestFalse(TEXT("Source movement updates the copy"), Copy->GetActorTransform().Equals(Start));
+    auto Matches = [&]()
+    {
+        FTransform Near = Studio->GetActorTransform();
+        FTransform Far = Remote->GetActorTransform();
+        Near.RemoveScaling();
+        Far.RemoveScaling();
+        return Copy->GetActorTransform().GetRelativeTransform(Near).Equals(
+            Source->GetActorTransform().GetRelativeTransform(Far), 0.001);
+    };
+    TestTrue(TEXT("Source translation and rotation match"), Matches());
+    const FTransform BeforeScreenMove = Copy->GetActorTransform();
+    Remote->AddActorWorldOffset(FVector(22, -35, 0));
+    Module.Tick(0.2f);
+    TestTrue(TEXT("Screen-only movement waits for alignment"), BeforeScreenMove.Equals(Copy->GetActorTransform()));
+    Module.SyncForeground();
+    TestTrue(TEXT("Alignment uses the current screen"), Matches());
+    TestFalse(TEXT("Screen move changes copy offset"), BeforeScreenMove.Equals(Copy->GetActorTransform()));
+    World->EditorDestroyActor(Copy, true);
+    Module.Tick(0.2f);
+    TestFalse(TEXT("Removing the copy restores the source to nDisplay"),
+        Remote->GetConfigData()->StageSettings.HideList.AutoAddedActors.Contains(Source));
+    return true;
+}
+#endif
+
+#undef LOCTEXT_NAMESPACE
+

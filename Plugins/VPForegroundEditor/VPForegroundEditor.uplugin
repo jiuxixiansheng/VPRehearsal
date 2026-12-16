@@ -1,0 +1,21 @@
+{
+  "FileVersion": 3,
+  "Version": 2,
+  "VersionName": "2.0",
+  "FriendlyName": "VP Foreground Editor",
+  "Description": "Link props in VP content sublevels or Level Instances to studio copies and switch scenes in the editor.",
+  "Category": "Virtual Production",
+  "EnabledByDefault": true,
+  "CanContainContent": false,
+  "Modules": [
+    {
+      "Name": "VPForegroundEditor",
+      "Type": "Editor",
+      "LoadingPhase": "PostEngineInit",
+      "PlatformAllowList": ["Win64"]
+    }
+  ],
+  "Plugins": [
+    { "Name": "nDisplay", "Enabled": true }
+  ]
+}
