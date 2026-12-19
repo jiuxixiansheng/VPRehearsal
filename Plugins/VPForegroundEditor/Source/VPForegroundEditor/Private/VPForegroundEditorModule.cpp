@@ -19,6 +19,10 @@
 #include "LevelUtils.h"
 #include "Misc/AutomationTest.h"
 #include "ScopedTransaction.h"
+#include "HAL/IConsoleManager.h"
+#include "Misc/ScopedSlowTask.h"
+#include "VPSceneSwitch.h"
+#include "Widgets/Layout/SScrollBox.h"
 #include "ToolMenus.h"
 #include "Widgets/Docking/SDockTab.h"
 #include "Widgets/Input/SButton.h"
@@ -50,6 +54,11 @@ FString SlotPosePrefix(int32 Slot)
 
 void Report(const FString& Message, bool bSuccess = false)
 {
+    UE_LOG(LogTemp, Display, TEXT("VPScene %s | %s"), bSuccess ? TEXT("OK") : TEXT("Blocked"), *Message);
+    if (IsRunningCommandlet())
+    {
+        return;
+    }
     FNotificationInfo Info(FText::FromString(Message));
     Info.ExpireDuration = bSuccess ? 4.0f : 8.0f;
     if (const TSharedPtr<SNotificationItem> Item = FSlateNotificationManager::Get().AddNotification(Info))
@@ -149,8 +158,13 @@ FString LevelPrefix(int32 Slot)
 
 FName BoundPackage(UWorld* World, int32 Slot)
 {
+    const AWorldSettings* Settings = World && World->PersistentLevel ? World->GetWorldSettings(false, false) : nullptr;
+    if (!Settings)
+    {
+        return NAME_None;
+    }
     const FString Prefix = LevelPrefix(Slot);
-    for (FName Tag : World->GetWorldSettings()->Tags)
+    for (FName Tag : Settings->Tags)
     {
         const FString Value = Tag.ToString();
         if (Value.StartsWith(Prefix))
@@ -368,12 +382,16 @@ class FVPForegroundEditorModule final : public IModuleInterface
 public:
     void StartupModule() override
     {
+        SceneCommand = IConsoleManager::Get().RegisterConsoleCommand(TEXT("VP.Scene"),
+            TEXT("VP.Scene 1..4 loads one bound set. VP.Scene 0 unloads the sets and keeps the studio."),
+            FConsoleCommandWithArgsDelegate::CreateRaw(this, &FVPForegroundEditorModule::RunSceneCommand));
         if (IsRunningCommandlet())
         {
             return;
         }
         TickHandle = FTSTicker::GetCoreTicker().AddTicker(
             FTickerDelegate::CreateRaw(this, &FVPForegroundEditorModule::Tick), 0.2f);
+        FEditorDelegates::PostPIEStarted.AddRaw(this, &FVPForegroundEditorModule::OnPreviewStarted);
         FGlobalTabmanager::Get()->RegisterNomadTabSpawner(VPForeground::TabName,
             FOnSpawnTab::CreateRaw(this, &FVPForegroundEditorModule::SpawnTab))
             .SetDisplayName(LOCTEXT("Tab", "VP 前景工具"))
@@ -384,11 +402,13 @@ public:
 
     void ShutdownModule() override
     {
+        IConsoleManager::Get().UnregisterConsoleObject(SceneCommand);
         if (!TickHandle.IsValid())
         {
             return;
         }
         FTSTicker::GetCoreTicker().RemoveTicker(TickHandle);
+        FEditorDelegates::PostPIEStarted.RemoveAll(this);
         VPForeground::ApplyExclusions(OwnedExclusions, {});
         if (Tab.IsValid())
         {
@@ -401,6 +421,7 @@ public:
 
 private:
     friend class FVPForegroundLinkTest;
+    IConsoleObject* SceneCommand = nullptr;
     FTSTicker::FDelegateHandle TickHandle;
     VPForeground::FHiddenActors OwnedExclusions;
     TMap<TWeakObjectPtr<AActor>, FTransform> LastSourcePoses;
@@ -409,6 +430,74 @@ private:
     int32 BindingSlot = 1;
     TWeakObjectPtr<UWorld> LastWorld;
     TWeakPtr<SDockTab> Tab;
+
+    // Editor-only visibility is transient. Do not let props for detached sets
+    // reappear on reopening the map or when PIE duplicates the persistent level.
+    static void HideDetachedProps(UWorld* EditorWorld, UWorld* PropsWorld)
+    {
+        using namespace VPForeground;
+        if (!EditorWorld || !PropsWorld || !PropsWorld->PersistentLevel)
+        {
+            return;
+        }
+        for (int32 Slot = 1; Slot <= SlotCount; ++Slot)
+        {
+            const FName Package = BoundPackage(EditorWorld, Slot);
+            if (!Package.IsNone() && !FLevelUtils::FindStreamingLevel(EditorWorld, Package))
+            {
+                for (AActor* Prop : StudioProps(PropsWorld, Slot))
+                {
+                    if (EditorWorld == PropsWorld)
+                    {
+                        Prop->SetIsTemporarilyHiddenInEditor(true);
+                    }
+                    else
+                    {
+                        Prop->SetActorHiddenInGame(true);
+                        Prop->SetActorEnableCollision(false);
+                    }
+                }
+            }
+        }
+    }
+
+    void OnPreviewStarted(bool)
+    {
+        if (GEditor && GEditor->PlayWorld)
+        {
+            HideDetachedProps(GEditor->GetEditorWorldContext().World(), GEditor->PlayWorld);
+        }
+    }
+
+    void ReadActiveSlot(UWorld* World)
+    {
+        ActiveSlot = 0;
+        BindingSlot = 1;
+        if (!World || !World->PersistentLevel || !World->GetWorldSettings(false, false))
+        {
+            LastWorld.Reset();
+            return;
+        }
+        LastWorld = World;
+        HideDetachedProps(World, World);
+        for (int32 Index = 1; Index <= VPForeground::SlotCount; ++Index)
+        {
+            const auto Scene = VPForeground::ResolveScene(World, Index);
+            if (Scene.Level && Scene.Level->bIsVisible)
+            {
+                ActiveSlot = BindingSlot = Index;
+                break;
+            }
+        }
+    }
+
+    void RunSceneCommand(const TArray<FString>& Args)
+    {
+        if (Args.Num() == 1 && Args[0].Len() == 1 && Args[0][0] >= TEXT('0') && Args[0][0] <= TEXT('4'))
+        {
+            SwitchScene(Args[0][0] - TEXT('0'));
+        }
+    }
 
     UWorld* GetEditingWorld()
     {
@@ -420,9 +509,7 @@ private:
         }
         if (LastWorld.Get() != World)
         {
-            LastWorld = World;
-            ActiveSlot = 1;
-            BindingSlot = 1;
+            ReadActiveSlot(World);
         }
         return World;
     }
@@ -444,22 +531,51 @@ private:
     {
         if (UWorld* World = VPForeground::GetWorld(); LastWorld.Get() != World)
         {
-            LastWorld = World;
-            ActiveSlot = BindingSlot = 1;
+            ReadActiveSlot(World);
         }
-        const auto Switches = SNew(SHorizontalBox);
+        const auto Switches = SNew(SVerticalBox);
         const auto BindingSlots = SNew(SHorizontalBox);
         for (int32 Slot = 1; Slot <= VPForeground::SlotCount; ++Slot)
         {
-            Switches->AddSlot().AutoWidth().Padding(0, 0, 6, 0)
+            Switches->AddSlot().AutoHeight().Padding(0, 0, 0, 4)
             [
                 SNew(SButton)
-                .Text_Lambda([this, Slot]()
+                .ContentPadding(FMargin(9, 5))
+                .IsEnabled_Lambda([this]() { return !bUpdating && VPForeground::GetWorld(); })
+                .ToolTipText_Lambda([Slot]()
                 {
-                    return FText::FromString(FString::Printf(TEXT("场景 %d%s"), Slot,
-                        ActiveSlot == Slot ? TEXT("  ●") : TEXT("")));
+                    UWorld* World = VPForeground::GetWorld();
+                    const FName Package = World ? VPForeground::BoundPackage(World, Slot) : NAME_None;
+                    return Package.IsNone() ? LOCTEXT("Legacy", "配置场景或切换已有实例")
+                        : FText::FromString(Package.ToString() + TEXT("\n卸载其他已绑定布景，再载入此场景。"));
                 })
                 .OnClicked_Lambda([this, Slot]() { SwitchScene(Slot); return FReply::Handled(); })
+                [
+                    SNew(SHorizontalBox)
+                    + SHorizontalBox::Slot().FillWidth(1)
+                    [
+                        SNew(STextBlock).Text_Lambda([Slot]()
+                        {
+                            UWorld* World = VPForeground::GetWorld();
+                            const FName Package = World ? VPForeground::BoundPackage(World, Slot) : NAME_None;
+                            return FText::FromString(FString::Printf(TEXT("%02d    %s"), Slot, *VPForeground::SlotLabel(Slot, Package)));
+                        })
+                    ]
+                    + SHorizontalBox::Slot().AutoWidth().Padding(12, 0, 0, 0)
+                    [
+                        SNew(STextBlock).Text_Lambda([this, Slot]()
+                        {
+                            UWorld* World = VPForeground::GetWorld();
+                            if (!World) return LOCTEXT("Playing", "播放中");
+                            const FName Package = VPForeground::BoundPackage(World, Slot);
+                            if (Package.IsNone()) return ActiveSlot == Slot ? LOCTEXT("Current", "当前") : FText::GetEmpty();
+                            ULevelStreaming* Stream = FLevelUtils::FindStreamingLevel(World, Package);
+                            if (!Stream || !Stream->GetLoadedLevel()) return LOCTEXT("Off", "未加载");
+                            return Stream->GetLoadedLevel()->bIsVisible ? LOCTEXT("Visible", "●  已加载")
+                                : LOCTEXT("Hidden", "已加载 · 隐藏");
+                        })
+                    ]
+                ]
             ];
             BindingSlots->AddSlot().AutoWidth().Padding(0, 0, 6, 0)
             [
@@ -484,8 +600,27 @@ private:
         [
             SNew(SBox).Padding(12.f)
             [
+                SNew(SScrollBox)
+                + SScrollBox::Slot()
+                [
                 SNew(SVerticalBox)
-                + SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 8) [ Switches ]
+                + SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 6)
+                [
+                    SNew(STextBlock).Text(LOCTEXT("Sets", "切换布景 · 仅加载所选场景"))
+                ]
+                + SVerticalBox::Slot().AutoHeight() [ Switches ]
+                + SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 6)
+                [
+                    SNew(SButton).Text(LOCTEXT("Unload", "仅保留摄影棚 · 卸载所有布景"))
+                    .HAlign(HAlign_Center).ContentPadding(FMargin(8, 4))
+                    .IsEnabled_Lambda([this]() { return !bUpdating && VPForeground::GetWorld(); })
+                    .OnClicked_Lambda([this]() { SwitchScene(0); return FReply::Handled(); })
+                ]
+                + SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 14)
+                [
+                    SNew(STextBlock).AutoWrapText(true)
+                    .Text(LOCTEXT("Hint", "切换前请保存布景。卸载可能清空撤销历史。保存主关卡后，下次只载入保留的布景。"))
+                ]
                 + SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 4)
                 [
                     SNew(SButton).Text(LOCTEXT("Move", "创建或更新棚内副本"))
@@ -515,6 +650,7 @@ private:
                 [
                     SNew(SButton).Text(LOCTEXT("BindStudio", "将选中的 nDisplay 设为摄影棚屏"))
                     .OnClicked_Lambda([this]() { BindScreen(true); return FReply::Handled(); })
+                ]
                 ]
             ]
         ];
@@ -676,29 +812,85 @@ private:
     {
         using namespace VPForeground;
         UWorld* World = GetEditingWorld();
-        if (!World)
+        if (!World || !World->PersistentLevel || !World->GetWorldSettings(false, false))
         {
+            return;
+        }
+        if (bUpdating || IsGarbageCollecting() || UE::IsSavingPackage() || GIsTransacting
+            || IsEngineExitRequested() || GEditor->IsPlayingSessionInEditor())
+        {
+            Report(TEXT("编辑器忙，请退出播放并等待当前操作完成。"));
             return;
         }
         ULevelInstanceSubsystem* Subsystem = World->GetSubsystem<ULevelInstanceSubsystem>();
-        const FContentScene Target = ResolveScene(World, Slot);
-        if (!Target.Level && !(Target.Host && Target.Host->GetLoadedLevel()))
-        {
-            Report(FString::Printf(TEXT("请先绑定并加载场景 %d 的内容子关卡。"), Slot));
-            return;
-        }
-        if (Subsystem->GetEditingLevelInstance())
+        if (Subsystem && Subsystem->GetEditingLevelInstance())
         {
             Report(TEXT("请先退出关卡实例的编辑模式，再切换场景。"));
             return;
         }
 
+        TGuardValue<bool> Guard(bUpdating, true);
+        if (Slot > 0 && BoundPackage(World, Slot).IsNone())
+        {
+            const FContentScene Legacy = ResolveScene(World, Slot);
+            if (!Legacy.Instance)
+            {
+                Report(FString::Printf(TEXT("请先绑定场景 %d 的内容子关卡。"), Slot));
+                return;
+            }
+        }
+
+        FSceneSwitch Plan;
+        for (int32 Index = 1; Index <= SlotCount; ++Index)
+        {
+            const FName Package = BoundPackage(World, Index);
+            if (!Package.IsNone())
+            {
+                const FString Problem = Plan.Prepare(World, Index, Package,
+                    FLevelUtils::FindStreamingLevel(World, Package), Index == Slot);
+                if (!Problem.IsEmpty())
+                {
+                    Report(Problem);
+                    return;
+                }
+            }
+        }
+        if (Slot == 0 && Plan.Seen.IsEmpty())
+        {
+            Report(TEXT("主关卡没有绑定普通美术子关卡。"));
+            return;
+        }
+        if (Plan.Outgoing.Num() || Plan.Incoming.IsSet())
+        {
+            FScopedSlowTask Task(1, LOCTEXT("Switching", "正在切换虚拍布景…"));
+            if (!IsRunningCommandlet()) Task.MakeDialogDelayed(0.5f);
+            Task.EnterProgressFrame();
+            ApplyExclusions(OwnedExclusions, {});
+            LastSourcePoses.Reset();
+            const FString Problem = Plan.Execute(World);
+            if (!Problem.IsEmpty())
+            {
+                ReadActiveSlot(World);
+                Refresh(World);
+                Report(Problem);
+                return;
+            }
+        }
+
+        // Resolve again after unloading. RemoveLevelsFromWorld may have collected all old actors.
+        const FContentScene Target = Slot ? ResolveScene(World, Slot) : FContentScene{};
+        if (Slot && !Target.Level && !Target.Instance)
+        {
+            Report(TEXT("所选场景未加载，请检查绑定和输出日志。"));
+            return;
+        }
         GEditor->SelectNone(false, true, false);
         for (int32 Index = 1; Index <= SlotCount; ++Index)
         {
             const FContentScene Scene = ResolveScene(World, Index);
             const bool bShow = Index == Slot;
-            if (Scene.Host && Scene.Host->GetLoadedLevel() && (bShow || Scene.Host != Target.Host))
+            if (Scene.Host && Scene.Host->GetLoadedLevel() && (bShow || Scene.Host != Target.Host)
+                && Scene.Host->GetLoadedLevel()->bIsVisible != bShow)
             {
                 UEditorLevelUtils::SetLevelVisibility(Scene.Host->GetLoadedLevel(), bShow, false,
                     ELevelVisibilityDirtyMode::DontModify);
@@ -714,16 +906,20 @@ private:
         }
         GEditor->NoteSelectionChange();
         GEditor->RedrawLevelEditingViewports();
-        ActiveSlot = BindingSlot = Slot;
-        Report(FString::Printf(TEXT("已切换到场景 %d"), Slot), true);
+        ActiveSlot = Slot;
+        if (Slot) BindingSlot = Slot;
+        Refresh(World);
+        Report(Slot ? FString::Printf(TEXT("已切换到 %s"), *SlotLabel(Slot, BoundPackage(World, Slot)))
+                    : TEXT("美术布景已卸载，摄影棚和拍摄设备已保留。"), true);
     }
 
     bool Tick(float)
     {
-        if (!bUpdating && !IsGarbageCollecting() && !GIsSavingPackage && !GIsTransacting && !IsEngineExitRequested())
+        if (!bUpdating && !IsGarbageCollecting() && !UE::IsSavingPackage() && !GIsTransacting && !IsEngineExitRequested())
         {
-            if (UWorld* World = VPForeground::GetWorld(); World && World->PersistentLevel && World->GetWorldSettings())
+            if (UWorld* World = VPForeground::GetWorld(); World && World->PersistentLevel && World->GetWorldSettings(false, false))
             {
+                if (LastWorld.Get() != World) ReadActiveSlot(World);
                 Refresh(World);
             }
         }
@@ -747,9 +943,13 @@ private:
                 continue;
             }
             const FContentScene Scene = ResolveScene(World, Slot);
+            if (!Scene.Level)
+            {
+                continue;
+            }
             auto* Studio = FindStudioScreen(World);
             auto* Content = FindContentScreen(World, Scene, Studio, Slot);
-            if (!Scene.Level || !Studio || !Content || Studio == Content)
+            if (!Studio || !Content || Studio == Content)
             {
                 continue;
             }
@@ -822,6 +1022,11 @@ private:
         UWorld* World = GetEditingWorld();
         if (!World)
         {
+            return;
+        }
+        if (ActiveSlot == 0)
+        {
+            Report(TEXT("请先加载一个布景。"));
             return;
         }
         const FContentScene Scene = ResolveScene(World, ActiveSlot);
@@ -908,6 +1113,11 @@ private:
         using namespace VPForeground;
         if (UWorld* World = GetEditingWorld())
         {
+            if (ActiveSlot == 0)
+            {
+                Report(TEXT("请先加载一个布景。"));
+                return;
+            }
             const FScopedTransaction Transaction(LOCTEXT("SyncTransaction", "按远端屏重新对齐 VP 前景"));
             const int32 Total = StudioProps(World, ActiveSlot).Num();
             const int32 Aligned = Refresh(World, ActiveSlot);
@@ -956,7 +1166,8 @@ bool FVPForegroundAlignmentTest::RunTest(const FString& Parameters)
         auto* Subsystem = World->GetSubsystem<ULevelInstanceSubsystem>();
         const auto Scene = VPForeground::ResolveScene(World, 1);
         auto* StudioScreen = VPForeground::FindStudioScreen(World);
-        if (TestNotNull(TEXT("MansLab is bound to scene 1"), Scene.Level)
+        TestFalse(TEXT("MansLab is bound to scene 1"), VPForeground::BoundPackage(World, 1).IsNone() && !Scene.Instance);
+        if (Scene.Level
             && TestNotNull(TEXT("The studio nDisplay is available"), StudioScreen)
             && TestNotNull(TEXT("Level Instance subsystem is available"), Subsystem))
         {
