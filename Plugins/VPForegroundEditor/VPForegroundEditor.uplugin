@@ -1,9 +1,9 @@
 {
   "FileVersion": 3,
-  "Version": 2,
-  "VersionName": "2.0",
+  "Version": 3,
+  "VersionName": "3.0",
   "FriendlyName": "VP Foreground Editor",
-  "Description": "Link props in VP content sublevels or Level Instances to studio copies and switch scenes in the editor.",
+  "Description": "Load one VP set at a time, unload inactive art sublevels and keep studio foreground props aligned in the editor.",
   "Category": "Virtual Production",
   "EnabledByDefault": true,
   "CanContainContent": false,
