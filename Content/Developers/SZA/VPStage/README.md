@@ -1,6 +1,6 @@
 # YuYan_Total 实验室 VR 预演
 
-打开 `/Game/VprodProject/Maps/Preview/YuYan_Total`，从默认 Player Start 启动 **VR Preview**。摄影师从实验室进入，左手监视器默认显示摄影棚摄影机拍到的演员和弧屏合成画面，画幅为 2.35∶1。
+打开 `/Game/VprodProject/Maps/Preview/YuYan_Total`，从默认 Player Start 启动 **VR Preview**。摄影师从当前虚拟布景中的弧屏前进入，左手监视器默认显示摄影棚摄影机拍到的演员和弧屏合成画面，画幅为 2.35∶1。
 
 | 操作 | 功能 |
 | --- | --- |
@@ -23,7 +23,17 @@
 4. 在 **导出位置** 填写文件夹或完整的 `.xlsx` 路径，点击 **导出 Excel**。也可留空或使用 **另存为…** 选择路径。表格按场镜号排序，A 列为场镜号，B 列为可粘贴的 Transform。
 5. 在 Excel **单选并复制** 对应的 B 列单元格。在目标 UE 5.8 工程选中 nDisplay 根 Actor，按住 Shift 左击详情面板的 **Transform 分组标题**，也可右键选择 **Paste All Properties in Category**。导出包含该组需要的位置、旋转、缩放及 Mobility。目标分组字段须一致。
 
-书签记录相对父级 `VP_ContentRoot` 的变换。跨工程时请对齐父级坐标系，父级不同会改变最终世界位置。切换时实验室摄影机随弧屏移动，实验室演员、VR 出生点及演播厅弧屏保持原位，棚内演员按新的相对坐标同步。书签不记录焦距、独立机位或演员走位。
+书签记录相对父级 `VP_ContentRoot` 的变换。跨工程时请对齐父级坐标系，父级不同会改变最终世界位置。虚拟布景中的演员和演播厅弧屏保持原位，棚内演员按新的相对坐标同步。书签不记录焦距、独立机位或演员走位。
+
+### 换机位时的出生点与传送地面
+
+在世界大纲中移动或旋转常驻子关卡 `YY_LED_Content` 里的 **`YY_LED_ContentRenderOrigin`**，或切换弧屏书签。它的三个子物体会保持各自的相对位置和朝向。
+
+- `YY_Lab_CineCamera` 为虚拟摄影机。
+- `YY_EntryPlayerStart` 决定下一次进入 VR 的位置和朝向。保留唯一的 `YYKey:EntryPlayerStart` 标签。
+- `YY_Lab_NavBounds` 限定导航范围，下面的 `Plane` 组件提供传送碰撞。保持 `Plane` 的碰撞预设为 `BlockAll`、对象类型为 `WorldStatic`。
+
+通常只需平移和绕 Z 轴旋转，保持缩放为 1，避免地面倾斜或变形。停止拖动后工具会自动刷新碰撞与导航。等导航构建完成再启动 VR Preview，按 **P** 可检查绿色可传送区域。保存改动时同时保存受影响的主关卡和子关卡。摄影棚的 `YY_LED_Screen` 和独立导航体无需移动。
 
 ## 监视器中的红色顶棚
 
