@@ -4,7 +4,9 @@
 #include "Components/StaticMeshComponent.h"
 #include "DisplayClusterRootActor.h"
 #include "Editor.h"
+#include "Editor/UnrealEdEngine.h"
 #include "EditorLevelUtils.h"
+#include "UnrealEdGlobals.h"
 #include "Engine/LevelStreaming.h"
 #include "Engine/StaticMeshActor.h"
 #include "Engine/Selection.h"
@@ -18,6 +20,7 @@
 #include "LevelInstance/LevelInstanceSubsystem.h"
 #include "LevelUtils.h"
 #include "Misc/AutomationTest.h"
+#include "Misc/MessageDialog.h"
 #include "ScopedTransaction.h"
 #include "HAL/IConsoleManager.h"
 #include "Misc/ScopedSlowTask.h"
@@ -38,6 +41,7 @@ namespace VPForeground
 constexpr int32 SlotCount = 4;
 const FName TabName(TEXT("VPForegroundEditor"));
 const FName StudioTag(TEXT("VPForeground.StudioScreen"));
+const FString SourcePrefix(TEXT("VPForeground.Source."));
 const FString PosePrefix(TEXT("VPForeground.Pose."));
 const FString InstancePrefix(TEXT("VPForeground.Instance."));
 const FString ScreenPrefix(TEXT("VPForeground.Screen."));
@@ -244,7 +248,7 @@ ADisplayClusterRootActor* FindContentScreen(UWorld* World, const FContentScene& 
 
 FString LinkPrefix(int32 Slot)
 {
-    return FString::Printf(TEXT("VPForeground.Source.%d:"), Slot);
+    return SourcePrefix + FString::FromInt(Slot) + TEXT(":");
 }
 
 FGuid SourceId(const AActor& Actor, int32 Slot)
@@ -335,6 +339,28 @@ TArray<AActor*> StudioProps(UWorld* World, int32 Slot)
         }
     }
     return Result;
+}
+
+enum class ERemovalScope { Selected, CurrentScene };
+
+bool ConfirmClear(const FText& Message)
+{
+    return FMessageDialog::Open(EAppMsgType::YesNo, EAppReturnType::No, Message,
+        LOCTEXT("ClearTitle", "清空当前场景前景")) == EAppReturnType::Yes;
+}
+
+// Only a source GUID identifies a copy. A legacy pose can belong to a moved original.
+bool IsLinkedCopy(const AActor& Prop, int32 Slot)
+{
+    if (!SourceId(Prop, Slot).IsValid()) return false;
+    int32 Links = 0;
+    for (FName Tag : Prop.Tags)
+    {
+        const FString Value = Tag.ToString();
+        if (Value.StartsWith(PosePrefix)) return false;
+        if (Value.StartsWith(SourcePrefix)) ++Links;
+    }
+    return Links == 1;
 }
 
 // Only remove session exclusions that this plugin added. The user's saved Hide List remains independent.
@@ -626,10 +652,24 @@ private:
                     SNew(SButton).Text(LOCTEXT("Move", "创建或更新棚内副本"))
                     .OnClicked_Lambda([this]() { LinkSelected(); return FReply::Handled(); })
                 ]
-                + SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 14)
+                + SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 4)
                 [
                     SNew(SButton).Text(LOCTEXT("Sync", "重新对齐当前场景的棚内前景"))
                     .OnClicked_Lambda([this]() { SyncForeground(); return FReply::Handled(); })
+                ]
+                + SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 4)
+                [
+                    SNew(SButton).Text(LOCTEXT("Unlink", "取消选中前景"))
+                    .ToolTipText(LOCTEXT("UnlinkTip", "选中当前布景的原件或棚内副本，可多选。只删除对应的棚内副本，保留原件。"))
+                    .IsEnabled_Lambda([this]() { return !bUpdating && ActiveSlot && VPForeground::GetWorld(); })
+                    .OnClicked_Lambda([this]() { RemoveForeground(VPForeground::ERemovalScope::Selected); return FReply::Handled(); })
+                ]
+                + SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 14)
+                [
+                    SNew(SButton).Text(LOCTEXT("ClearScene", "清空当前场景前景"))
+                    .ToolTipText(LOCTEXT("ClearSceneTip", "确认后删除当前加载布景的全部关联副本，保留原件和其他场景的前景。"))
+                    .IsEnabled_Lambda([this]() { return !bUpdating && ActiveSlot && VPForeground::GetWorld(); })
+                    .OnClicked_Lambda([this]() { RemoveForeground(VPForeground::ERemovalScope::CurrentScene); return FReply::Handled(); })
                 ]
                 + SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 4)
                 [
@@ -1108,6 +1148,94 @@ private:
             ActiveSlot, Created, Selection.Num() - Created - Failed, Failed), Failed == 0);
     }
 
+    void RemoveForeground(VPForeground::ERemovalScope Scope,
+        TFunctionRef<bool(const FText&)> Confirm = VPForeground::ConfirmClear)
+    {
+        using namespace VPForeground;
+        UWorld* World = GetEditingWorld();
+        if (!World || !GUnrealEd || bUpdating || GIsTransacting || UE::IsSavingPackage()) return;
+        if (!ActiveSlot || !World->PersistentLevel || FLevelUtils::IsLevelLocked(World->PersistentLevel))
+        {
+            Report(TEXT("请先加载布景，并确认摄影棚主关卡可以编辑。"));
+            return;
+        }
+        const int32 Slot = ActiveSlot;
+        const FContentScene Scene = ResolveScene(World, Slot);
+        if (!Scene.Level || !Scene.Level->bIsVisible)
+        {
+            Report(TEXT("当前布景不可见，请先在前景工具中切换到要操作的场景。"));
+            return;
+        }
+
+        const bool bClear = Scope == ERemovalScope::CurrentScene;
+        TSet<AActor*> SelectedCopies;
+        TSet<FGuid> SelectedSources;
+        if (!bClear)
+        {
+            for (AActor* Actor : SelectedActors())
+            {
+                if (Actor->GetLevel() == Scene.Level) SelectedSources.Add(Actor->GetActorGuid());
+                if (Actor->GetLevel() == World->PersistentLevel) SelectedCopies.Add(Actor);
+            }
+            if (SelectedCopies.IsEmpty() && SelectedSources.IsEmpty())
+            {
+                Report(TEXT("请选中当前布景的前景原件或它的棚内副本。"));
+                return;
+            }
+        }
+
+        TArray<AActor*> Targets;
+        const auto Props = StudioProps(World, Slot);
+        int32 Protected = 0;
+        for (AActor* Prop : Props)
+        {
+            if (!IsLinkedCopy(*Prop, Slot))
+            {
+                ++Protected;
+                continue;
+            }
+            if (bClear || SelectedCopies.Contains(Prop) || SelectedSources.Contains(SourceId(*Prop, Slot)))
+            {
+                if (FLevelUtils::IsLevelLocked(Prop) || !GUnrealEd->CanDeleteActor(Prop))
+                {
+                    Report(FString::Printf(TEXT("棚内副本 %s 无法删除，本次操作已取消。"), *Prop->GetActorLabel()));
+                    return;
+                }
+                Targets.Add(Prop);
+            }
+        }
+        const FString Notice = Protected
+            ? FString::Printf(TEXT(" 已保留 %d 个旧版或关联不明确的道具。"), Protected) : FString();
+        if (Targets.IsEmpty())
+        {
+            Report(FString(bClear ? TEXT("当前场景没有可清空的棚内副本。") : TEXT("所选物体没有对应的当前场景副本。")) + Notice);
+            return;
+        }
+
+        TGuardValue<bool> Guard(bUpdating, true);
+        const FString Label = Scene.Instance ? Scene.Instance->GetActorLabel() : SlotLabel(Slot, BoundPackage(World, Slot));
+        if (bClear && !Confirm(FText::Format(LOCTEXT("ClearQuestion",
+            "确定删除场景 {0}「{1}」的全部 {2} 个棚内副本吗？\n\n保留虚拟场景原件和其他场景的前景。{3}"),
+            Slot, FText::FromString(Label), Targets.Num(), FText::FromString(Notice))))
+        {
+            return;
+        }
+
+        // Release only our preview references before UE checks for external references.
+        ApplyExclusions(OwnedExclusions, {});
+        {
+            const FScopedTransaction Transaction(bClear ? LOCTEXT("ClearScene", "清空当前场景前景")
+                : LOCTEXT("Unlink", "取消选中前景"));
+            GUnrealEd->DeleteActors(Targets, World, GEditor->GetSelectedActors()->GetElementSelectionSet());
+        }
+        // UE may skip a referenced actor. Rebuild exclusions from the surviving links, including on cancellation.
+        Refresh(World);
+        GEditor->RedrawLevelEditingViewports();
+        const int32 Removed = Props.Num() - StudioProps(World, Slot).Num();
+        Report(FString::Printf(TEXT("「%s」已删除 %d / %d 个棚内副本。"), *Label, Removed, Targets.Num())
+            + Notice, Removed == Targets.Num());
+    }
+
     void SyncForeground()
     {
         using namespace VPForeground;
@@ -1193,6 +1321,8 @@ bool FVPForegroundLinkTest::RunTest(const FString& Parameters)
     }
     auto& Module = FModuleManager::GetModuleChecked<FVPForegroundEditorModule>("VPForegroundEditor");
     Module.GetEditingWorld();
+    const auto Panel = FGlobalTabmanager::Get()->TryInvokeTab(TabName);
+    if (!TestTrue(TEXT("Foreground panel opens"), Panel.IsValid())) return false;
     ADisplayClusterRootActor* Studio = FindStudioScreen(World);
     ADisplayClusterRootActor* Remote = FindContentScreen(World, ResolveScene(World, 1), Studio, 1);
     if (!TestNotNull(TEXT("Remote nDisplay"), Remote) || !TestNotNull(TEXT("Studio nDisplay"), Studio))
@@ -1248,10 +1378,77 @@ bool FVPForegroundLinkTest::RunTest(const FString& Parameters)
     Module.SyncForeground();
     TestTrue(TEXT("Alignment uses the current screen"), Matches());
     TestFalse(TEXT("Screen move changes copy offset"), BeforeScreenMove.Equals(Copy->GetActorTransform()));
-    World->EditorDestroyActor(Copy, true);
-    Module.Tick(0.2f);
-    TestFalse(TEXT("Removing the copy restores the source to nDisplay"),
+    // The binding selector must not change which set a destructive operation affects.
+    Module.BindingSlot = 1;
+    GEditor->SelectNone(false, true, false);
+    Module.RemoveForeground(ERemovalScope::Selected);
+    TestEqual(TEXT("No selection keeps the copy"), StudioProps(World, 4).Num(), 1);
+
+    GEditor->SelectActor(Source, true, true);
+    Module.RemoveForeground(ERemovalScope::Selected);
+    TestEqual(TEXT("Unlink by source removes only the copy"), StudioProps(World, 4).Num(), 0);
+    TestTrue(TEXT("Source survives unlink"), IsValid(Source) && Source->GetLevel() == Level);
+    TestFalse(TEXT("Unlink restores nDisplay visibility"),
         Remote->GetConfigData()->StageSettings.HideList.AutoAddedActors.Contains(Source));
+    TestTrue(TEXT("Unlink can be undone"), GEditor->UndoTransaction());
+    Module.Tick(0.2f);
+    TestEqual(TEXT("Undo restores the linked copy"), StudioProps(World, 4).Num(), 1);
+    TestTrue(TEXT("Undo restores the nDisplay exclusion"),
+        Remote->GetConfigData()->StageSettings.HideList.AutoAddedActors.Contains(Source));
+    TestTrue(TEXT("Unlink can be redone"), GEditor->RedoTransaction());
+    Module.Tick(0.2f);
+    TestEqual(TEXT("Redo removes the copy"), StudioProps(World, 4).Num(), 0);
+
+    AStaticMeshActor* Second = World->SpawnActor<AStaticMeshActor>(Spawn);
+    Second->GetStaticMeshComponent()->SetStaticMesh(Source->GetStaticMeshComponent()->GetStaticMesh());
+    auto LinkBoth = [&]()
+    {
+        GEditor->SelectNone(false, true, false);
+        GEditor->SelectActor(Source, true, false);
+        GEditor->SelectActor(Second, true, true);
+        Module.LinkSelected();
+    };
+    LinkBoth();
+    const auto Pair = StudioProps(World, 4);
+    if (!TestEqual(TEXT("Two linked props"), Pair.Num(), 2)) return false;
+    GEditor->SelectNone(false, true, false);
+    GEditor->SelectActor(Pair[0], true, true);
+    Module.RemoveForeground(ERemovalScope::Selected);
+    TestEqual(TEXT("Selecting a studio copy unlinks just that copy"), StudioProps(World, 4).Num(), 1);
+    LinkBoth();
+    for (AActor* Item : StudioProps(World, 4)) GEditor->SelectActor(Item, true, false);
+    Module.RemoveForeground(ERemovalScope::Selected);
+    TestEqual(TEXT("Selecting both sides of two links deduplicates the copies"), StudioProps(World, 4).Num(), 0);
+
+    LinkBoth();
+    GEditor->SelectNone(false, true, false);
+    Spawn.OverrideLevel = World->PersistentLevel;
+    AActor* Other = World->SpawnActor<AStaticMeshActor>(Spawn);
+    SetTag(*Other, FName(*(LinkPrefix(1) + Source->GetActorGuid().ToString(EGuidFormats::Digits))), true);
+    AActor* Legacy = World->SpawnActor<AStaticMeshActor>(Spawn);
+    SetTag(*Legacy, FName(*(SlotPosePrefix(4) + FTransform::Identity.ToString())), true);
+    const int32 Count = StudioProps(World, 4).Num();
+    TestEqual(TEXT("Two copies and a legacy prop"), Count, 3);
+    GEditor->SelectActor(Other, true, true);
+    Module.RemoveForeground(ERemovalScope::Selected);
+    TestTrue(TEXT("A selected copy from another set is ignored"), IsValid(Other) && StudioProps(World, 4).Num() == Count);
+    GEditor->SelectNone(false, true, false);
+    Module.LinkSelected();
+    TestEqual(TEXT("Empty update cannot delete props"), StudioProps(World, 4).Num(), Count);
+    bool bAsked = false;
+    Module.RemoveForeground(ERemovalScope::CurrentScene, [&](const FText&) { bAsked = true; return false; });
+    TestTrue(TEXT("Cancel keeps all props"), bAsked && StudioProps(World, 4).Num() == Count);
+    Module.RemoveForeground(ERemovalScope::CurrentScene, [](const FText&) { return true; });
+    TestTrue(TEXT("Clear protects old moved originals"), IsValid(Legacy) && StudioProps(World, 4).Num() == 1);
+    TestTrue(TEXT("Clear keeps other sets and both originals"), IsValid(Other) && IsValid(Source) && IsValid(Second));
+    TestFalse(TEXT("Clear releases both sources"),
+        Remote->GetConfigData()->StageSettings.HideList.AutoAddedActors.Contains(Source)
+        || Remote->GetConfigData()->StageSettings.HideList.AutoAddedActors.Contains(Second));
+    Module.RemoveForeground(ERemovalScope::CurrentScene, [&](const FText&) { AddError(TEXT("No links left to confirm")); return false; });
+    TestTrue(TEXT("Undo clear"), GEditor->UndoTransaction());
+    Module.Tick(0.2f);
+    TestEqual(TEXT("One undo restores all cleared props"), StudioProps(World, 4).Num(), Count);
+    Panel->RequestCloseTab();
     return true;
 }
 #endif
