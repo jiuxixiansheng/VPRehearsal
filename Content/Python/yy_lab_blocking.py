@@ -1,4 +1,4 @@
-"""Editor-side actor pairing for YuYan_Total. Runtime sync lives in the camera rig."""
+"""Editor-side actor pairing and teleport ground updates for YuYan_Total."""
 from contextlib import contextmanager
 import time
 
@@ -23,6 +23,8 @@ _handle = globals().get("_handle")
 _next_update = 0.0
 _last_error = None
 _editing = False
+_screen_pose = None
+_nav_due = None
 
 
 def _id(actor):
@@ -160,9 +162,40 @@ def _move(source, target, lab, studio):
     return True
 
 
-def sync_now():
+def _sync_navigation(world, lab, defer):
+    """The attachment moves the volume, but UE only notifies navigation on direct volume moves."""
+    global _screen_pose, _nav_due
+    pose = lab.get_actor_transform()
+    if _screen_pose is None and defer:
+        _screen_pose = pose
+        return
+    now = time.monotonic()
+    if _screen_pose is None or not pose.is_near_equal(_screen_pose, 0.001, 1e-7, 1e-7):
+        _screen_pose = pose
+        _nav_due = now + 0.15
+    if _nav_due is None or (defer and now < _nav_due):
+        return
+
+    # Only the attached lab volume. The studio has its own independent bounds.
+    for volume in lab.get_attached_actors():
+        if not isinstance(volume, unreal.NavMeshBoundsVolume) or volume.get_actor_label() != "YY_Lab_NavBounds":
+            continue
+        nav = unreal.NavigationSystemV1.get_navigation_system(world)
+        if not nav:
+            return
+        for plane in volume.get_components_by_class(unreal.StaticMeshComponent):
+            if plane.get_name() == "Plane":
+                # Refresh the editor collision proxy without changing the local pose or profile.
+                plane.set_editor_property("relative_location", plane.relative_location,
+                                          unreal.PropertyAccessChangeNotifyMode.ALWAYS)
+        nav.on_navigation_bounds_updated(volume)
+    _nav_due = None
+
+
+def sync_now(*, defer_navigation=False):
     """Synchronize world transforms without holding editor objects between ticks."""
     world, lab, studio, rig = _context()
+    _sync_navigation(world, lab, defer_navigation)
     moved = False
     for pair in _pairs(world, rig):
         if pair["source"] and pair["target"]:
@@ -347,7 +380,7 @@ def refresh():
 
 
 def _tick(_delta):
-    global _next_update, _last_error, _paths
+    global _next_update, _last_error, _paths, _screen_pose, _nav_due
     now = time.monotonic()
     if _editing or _COMMANDLET or now < _next_update:
         return
@@ -358,9 +391,10 @@ def _tick(_delta):
         world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
         if not world or world.get_path_name() != _MAP:
             _paths = ()
+            _screen_pose = _nav_due = None
             _cache.clear()
             return
-        sync_now()
+        sync_now(defer_navigation=True)
         _last_error = None
         _next_update = now + 1 / 30
     except Exception as exc:
@@ -370,11 +404,12 @@ def _tick(_delta):
 
 
 def unregister():
-    global _handle, _paths
+    global _handle, _paths, _screen_pose, _nav_due
     if _handle is not None:
         unreal.unregister_slate_post_tick_callback(_handle)
         _handle = None
     _paths = ()
+    _screen_pose = _nav_due = None
     _cache.clear()
 
 

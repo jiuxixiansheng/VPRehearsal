@@ -1,9 +1,9 @@
 {
   "FileVersion": 3,
-  "Version": 3,
-  "VersionName": "3.0",
+  "Version": 4,
+  "VersionName": "3.1",
   "FriendlyName": "VP Foreground Editor",
-  "Description": "Load one VP set at a time, unload inactive art sublevels and keep studio foreground props aligned in the editor.",
+  "Description": "Load one VP set at a time and link, align or remove studio foreground copies in the editor.",
   "Category": "Virtual Production",
   "EnabledByDefault": true,
   "CanContainContent": false,
