@@ -8,7 +8,8 @@ public class VPForegroundEditor : ModuleRules
         PrivateDependencyModuleNames.AddRange(new[]
         {
             "Core", "CoreUObject", "Engine", "Slate", "SlateCore", "UnrealEd",
-            "ToolMenus", "DisplayCluster", "DisplayClusterConfiguration"
+            "ToolMenus", "DisplayCluster", "DisplayClusterConfiguration", "NavigationSystem",
+            "ContentBrowser", "ContentBrowserData", "AssetRegistry", "EditorWidgets"
         });
     }
 }

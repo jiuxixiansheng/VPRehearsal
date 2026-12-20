@@ -31,10 +31,14 @@
 
 - `YY_Lab_CineCamera` 为虚拟摄影机。
 - `YY_EntryPlayerStart` 决定下一次进入 VR 的位置和朝向。保留唯一的 `YYKey:EntryPlayerStart` 标签。
-- `YY_Lab_NavBounds` 限定导航范围，下面的 `Plane` 组件提供传送碰撞。保持 `Plane` 的碰撞预设为 `BlockAll`、对象类型为 `WorldStatic`。
+- `YY_Lab_NavBounds` 下的 `Plane` 是虚拟布景唯一的传送地面。保留它的 **Component Tags** 中的 `YYTeleportSurface`、碰撞预设 `BlockAll`、对象类型 `WorldStatic` 和 **Can Ever Affect Navigation**。不要把这个标签加到导航体的 Actor Tags 或其他网格上。
 - `YY_VirtualExposure` 控制弧屏前 VR 活动区域的曝光。
 
 通常只需平移和绕 Z 轴旋转，保持缩放为 1，避免地面倾斜或变形。停止拖动后工具会自动刷新碰撞与导航。等导航构建完成再启动 VR Preview，按 **P** 可检查绿色可传送区域。保存改动时同时保存受影响的主关卡和子关卡。摄影棚的 `YY_LED_Screen` 和独立导航体无需移动。
+
+右手传送只检测这块地面的正面。抛物线能穿过墙壁、桌椅和演员，落点可能处在道具内部。瞄到平面外或地面未加载时，落点圈会消失，松开摇杆不会移动。绿色网格的边缘会按导航代理半径向内收，实际落点以平面碰撞为准。
+
+更新插件后重启 UE。若按 **P** 看到布景道具在绿色网格上挖洞，等导航构建结束，在编辑器控制台运行 `VP.NavCheck`。输出日志中的 `Plane=1 Other=0` 表示虚拟区域只采集了指定地面。`Excluded` 是临时排除的导航来源数，道具的物理碰撞仍然保留。
 
 ## 调整虚拟布景的曝光
 
