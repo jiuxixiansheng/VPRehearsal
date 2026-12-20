@@ -1,9 +1,9 @@
 {
   "FileVersion": 3,
-  "Version": 4,
-  "VersionName": "3.1",
+  "Version": 9,
+  "VersionName": "3.5.1",
   "FriendlyName": "VP Foreground Editor",
-  "Description": "Load one VP set at a time and link, align or remove studio foreground copies in the editor.",
+  "Description": "Manage VP sets, foreground copies and virtual-stage floor navigation in the editor.",
   "Category": "Virtual Production",
   "EnabledByDefault": true,
   "CanContainContent": false,

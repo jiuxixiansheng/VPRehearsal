@@ -27,13 +27,26 @@
 
 ### 换机位时的出生点与传送地面
 
-在世界大纲中移动或旋转常驻子关卡 `YY_LED_Content` 里的 **`YY_LED_ContentRenderOrigin`**，或切换弧屏书签。它的三个子物体会保持各自的相对位置和朝向。
+在世界大纲中移动或旋转常驻子关卡 `YY_LED_Content` 里的 **`YY_LED_ContentRenderOrigin`**，或切换弧屏书签。它的四个子物体会保持各自的相对位置和朝向。
 
 - `YY_Lab_CineCamera` 为虚拟摄影机。
 - `YY_EntryPlayerStart` 决定下一次进入 VR 的位置和朝向。保留唯一的 `YYKey:EntryPlayerStart` 标签。
-- `YY_Lab_NavBounds` 限定导航范围，下面的 `Plane` 组件提供传送碰撞。保持 `Plane` 的碰撞预设为 `BlockAll`、对象类型为 `WorldStatic`。
+- `YY_Lab_NavBounds` 下的 `Plane` 是虚拟布景唯一的传送地面。保留它的 **Component Tags** 中的 `YYTeleportSurface`、碰撞预设 `BlockAll`、对象类型 `WorldStatic` 和 **Can Ever Affect Navigation**。不要把这个标签加到导航体的 Actor Tags 或其他网格上。
+- `YY_VirtualExposure` 控制弧屏前 VR 活动区域的曝光。
 
 通常只需平移和绕 Z 轴旋转，保持缩放为 1，避免地面倾斜或变形。停止拖动后工具会自动刷新碰撞与导航。等导航构建完成再启动 VR Preview，按 **P** 可检查绿色可传送区域。保存改动时同时保存受影响的主关卡和子关卡。摄影棚的 `YY_LED_Screen` 和独立导航体无需移动。
+
+右手传送只检测这块地面的正面。抛物线能穿过墙壁、桌椅和演员，落点可能处在道具内部。瞄到平面外或地面未加载时，落点圈会消失，松开摇杆不会移动。绿色网格的边缘会按导航代理半径向内收，实际落点以平面碰撞为准。
+
+更新插件后重启 UE。若按 **P** 看到布景道具在绿色网格上挖洞，等导航构建结束，在编辑器控制台运行 `VP.NavCheck`。输出日志中的 `Plane=1 Other=0` 表示虚拟区域只采集了指定地面。`Excluded` 是临时排除的导航来源数，道具的物理碰撞仍然保留。
+
+## 调整虚拟布景的曝光
+
+在世界大纲中选中 **`YY_VirtualExposure`**，在详情里搜索 `EV100`。将 **Min EV100** 和 **Max EV100** 同时设为相同的值，数值越大越暗。初始值均为 3，曝光补偿为 0。四套布景共用这组数值，切换书签时只移动曝光区域。要保留调整，请保存 `YY_LED_Content`。
+
+曝光区域跟随虚拟弧屏，水平覆盖 30.75 米见方的传送平面并向四边各留 1 米，高度从地面下 1 米到地面上 5 米。移动机位后要在区域内观察效果。编辑器视口需开启 **Game Settings**，按相机所在位置判断是否应用曝光。若以后扩大或单独移动传送地面，请相应调整曝光区域。
+
+保持 **Infinite Extent (Unbound)** 关闭、优先级 10000、混合权重 1 和混合半径 0。保留 **Metering Mode → Auto Exposure Histogram** 等曝光覆盖项，以便覆盖布景自带的手动曝光。原有布景的调色和 Bloom 仍然生效。摄影棚曝光单独用 `YY_StageExposure` 调整。
 
 ## 监视器中的红色顶棚
 
