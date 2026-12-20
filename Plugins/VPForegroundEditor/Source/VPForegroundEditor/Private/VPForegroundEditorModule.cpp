@@ -1,13 +1,23 @@
 #include "Modules/ModuleManager.h"
 
+#include "ActorGroupingUtils.h"
+#include "Algo/AllOf.h"
 #include "Components/DisplayClusterPreviewShareComponent.h"
+#include "Components/LightComponentBase.h"
+#include "Components/MeshComponent.h"
+#include "Components/PointLightComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "DisplayClusterRootActor.h"
 #include "Editor.h"
+#include "Editor/GroupActor.h"
 #include "Editor/UnrealEdEngine.h"
 #include "EditorLevelUtils.h"
+#include "FileHelpers.h"
+#include "Framework/Application/SlateApplication.h"
 #include "UnrealEdGlobals.h"
 #include "Engine/LevelStreaming.h"
+#include "Engine/PointLight.h"
+#include "Engine/SkyLight.h"
 #include "Engine/StaticMeshActor.h"
 #include "Engine/Selection.h"
 #include "EngineUtils.h"
@@ -25,7 +35,10 @@
 #include "HAL/IConsoleManager.h"
 #include "Misc/ScopedSlowTask.h"
 #include "VPSceneSwitch.h"
+#include "VPSceneCatalog.h"
+#include "VPPlaneNavigation.h"
 #include "Widgets/Layout/SScrollBox.h"
+#include "Widgets/Layout/SWrapBox.h"
 #include "ToolMenus.h"
 #include "Widgets/Docking/SDockTab.h"
 #include "Widgets/Input/SButton.h"
@@ -34,11 +47,16 @@
 #include "Widgets/SBoxPanel.h"
 #include "Widgets/Text/STextBlock.h"
 
+#if WITH_DEV_AUTOMATION_TESTS
+#include "Layout/Children.h"
+#include "SAssetSearchBox.h"
+#include "SAssetView.h"
+#endif
+
 #define LOCTEXT_NAMESPACE "VPForegroundEditor"
 
 namespace VPForeground
 {
-constexpr int32 SlotCount = 4;
 const FName TabName(TEXT("VPForegroundEditor"));
 const FName StudioTag(TEXT("VPForeground.StudioScreen"));
 const FString SourcePrefix(TEXT("VPForeground.Source."));
@@ -93,6 +111,79 @@ TArray<AActor*> SelectedActors()
     return Actors;
 }
 
+bool IsForegroundLight(const AActor* Actor)
+{
+    if (Actor->IsA<ALight>() || Actor->IsA<ASkyLight>()) return true;
+    // Include light-only blueprints. Mixed props keep their geometry.
+    if (!Actor->FindComponentByClass<ULightComponentBase>()) return false;
+    return TInlineComponentArray<UMeshComponent*>(Actor, /*bIncludeFromChildActors=*/true).IsEmpty();
+}
+
+// A lamp built into a blueprint must stay attached to its own hierarchy.
+// Disable illumination only on the studio copy, never on the remote original.
+void DisableCopyLights(AActor* Copy)
+{
+    TInlineComponentArray<ULightComponentBase*> Lights(Copy, /*bIncludeFromChildActors=*/true);
+    for (ULightComponentBase* Light : Lights)
+    {
+        if (Light->bAffectsWorld)
+        {
+            Light->Modify();
+            Light->bAffectsWorld = false;
+            Light->MarkRenderStateDirty();
+        }
+    }
+}
+
+// Snapshot the whole attachment tree before UE's copy/paste changes the selection.
+// GetAttachedActors appends uniquely, including when parent and child were both selected.
+TArray<AActor*> ForegroundSources(const TArray<AActor*>& Selection)
+{
+    TArray<AActor*> Sources = Selection;
+    for (AActor* Root : Selection)
+    {
+        if (IsValid(Root))
+        {
+            Root->GetAttachedActors(Sources, /*bResetArray=*/false, /*bRecursivelyIncludeAttachedActors=*/true);
+        }
+    }
+    Sources.RemoveAll([](const AActor* Actor)
+    {
+        // Component-generated children travel with their owner. Group containers
+        // are editor metadata, not additional props.
+        return !IsValid(Actor) || Actor->IsChildActor() || Actor->IsA<AGroupActor>() || IsForegroundLight(Actor);
+    });
+    return Sources;
+}
+
+AActor* CopyForegroundActor(AActor* Source, ULevel* Destination)
+{
+    USceneComponent* Root = Source->GetRootComponent();
+    USceneComponent* Parent = Root->GetAttachParent();
+    const FName Socket = Root->GetAttachSocketName();
+    const FTransform Relative = Root->GetRelativeTransform();
+
+    TArray<AActor*> Copies;
+    {
+        // UE 5.8 imports CopyPasteId only while grouping is enabled. Mask this
+        // actor's transient group pointer so selecting it cannot pull in siblings.
+        TGuardValue<TObjectPtr<AActor>> GroupGuard(Source->GroupActor, nullptr);
+        const bool bGrouping = UActorGroupingUtils::IsGroupingActive();
+        UActorGroupingUtils::SetGroupingActive(true);
+        UEditorLevelUtils::CopyActorsToLevel({Source}, Destination, false, false, true, &Copies);
+        UActorGroupingUtils::SetGroupingActive(bGrouping);
+    }
+
+    // The text exporter temporarily detaches the source and can reattach to
+    // its parent's default root instead of the original component.
+    if (IsValid(Parent) && (Root->GetAttachParent() != Parent || Root->GetAttachSocketName() != Socket))
+    {
+        Root->AttachToComponent(Parent, FAttachmentTransformRules::KeepWorldTransform, Socket);
+        Root->SetRelativeTransform(Relative);
+    }
+    return Copies.Num() == 1 && IsValid(Copies[0]) && Copies[0]->GetLevel() == Destination ? Copies[0] : nullptr;
+}
+
 template<typename ActorType, typename Predicate>
 TArray<ActorType*> FindActors(UWorld* World, Predicate Matches)
 {
@@ -119,9 +210,7 @@ ALevelInstance* FindInstance(UWorld* World, int32 Slot)
         Instances = FindActors<ALevelInstance>(World, [](const ALevelInstance* Actor)
         {
             return Actor->GetWorldAsset().ToSoftObjectPath().GetLongPackageName() == TEXT("/Game/Maps/L_MansLab_Master")
-                && !Actor->ActorHasTag(SlotTag(InstancePrefix, 2))
-                && !Actor->ActorHasTag(SlotTag(InstancePrefix, 3))
-                && !Actor->ActorHasTag(SlotTag(InstancePrefix, 4));
+                && !Actor->Tags.ContainsByPredicate([](FName Tag) { return Tag.ToString().StartsWith(InstancePrefix); });
         });
     }
     return Instances.Num() == 1 ? Instances[0] : nullptr;
@@ -152,31 +241,6 @@ bool IsInInstance(ULevelInstanceSubsystem& Subsystem, const AActor& Actor, const
         return !bFound;
     });
     return bFound;
-}
-
-// An ordinary streaming level is identified by its map package, even while hidden.
-FString LevelPrefix(int32 Slot)
-{
-    return FString::Printf(TEXT("VPForeground.Level.%d:"), Slot);
-}
-
-FName BoundPackage(UWorld* World, int32 Slot)
-{
-    const AWorldSettings* Settings = World && World->PersistentLevel ? World->GetWorldSettings(false, false) : nullptr;
-    if (!Settings)
-    {
-        return NAME_None;
-    }
-    const FString Prefix = LevelPrefix(Slot);
-    for (FName Tag : Settings->Tags)
-    {
-        const FString Value = Tag.ToString();
-        if (Value.StartsWith(Prefix))
-        {
-            return FName(*Value.RightChop(Prefix.Len()));
-        }
-    }
-    return NAME_None;
 }
 
 struct FContentScene
@@ -409,12 +473,15 @@ public:
     void StartupModule() override
     {
         SceneCommand = IConsoleManager::Get().RegisterConsoleCommand(TEXT("VP.Scene"),
-            TEXT("VP.Scene 1..4 loads one bound set. VP.Scene 0 unloads the sets and keeps the studio."),
+            TEXT("VP.Scene <number> loads a listed set. VP.Scene 0 unloads the sets and keeps the studio."),
             FConsoleCommandWithArgsDelegate::CreateRaw(this, &FVPForegroundEditorModule::RunSceneCommand));
         if (IsRunningCommandlet())
         {
             return;
         }
+        NavCommand = IConsoleManager::Get().RegisterConsoleCommand(TEXT("VP.NavCheck"),
+            TEXT("Check the editor navigation sources around the YuYan moving teleport floor."),
+            FConsoleCommandDelegate::CreateLambda([this]() { PlaneNavigation.Report(VPForeground::GetWorld()); }));
         TickHandle = FTSTicker::GetCoreTicker().AddTicker(
             FTickerDelegate::CreateRaw(this, &FVPForegroundEditorModule::Tick), 0.2f);
         FEditorDelegates::PostPIEStarted.AddRaw(this, &FVPForegroundEditorModule::OnPreviewStarted);
@@ -434,6 +501,8 @@ public:
             return;
         }
         FTSTicker::GetCoreTicker().RemoveTicker(TickHandle);
+        IConsoleManager::Get().UnregisterConsoleObject(NavCommand);
+        PlaneNavigation.Reset();
         FEditorDelegates::PostPIEStarted.RemoveAll(this);
         VPForeground::ApplyExclusions(OwnedExclusions, {});
         if (Tab.IsValid())
@@ -447,7 +516,10 @@ public:
 
 private:
     friend class FVPForegroundLinkTest;
+    friend class FVPSceneImportTest;
     IConsoleObject* SceneCommand = nullptr;
+    IConsoleObject* NavCommand = nullptr;
+    VPForeground::FPlaneNavigation PlaneNavigation;
     FTSTicker::FDelegateHandle TickHandle;
     VPForeground::FHiddenActors OwnedExclusions;
     TMap<TWeakObjectPtr<AActor>, FTransform> LastSourcePoses;
@@ -456,6 +528,9 @@ private:
     int32 BindingSlot = 1;
     TWeakObjectPtr<UWorld> LastWorld;
     TWeakPtr<SDockTab> Tab;
+    TWeakPtr<SVerticalBox> SceneRows;
+    TWeakPtr<SWrapBox> BindingRows;
+    TArray<int32> DisplayedSlots;
 
     // Editor-only visibility is transient. Do not let props for detached sets
     // reappear on reopening the map or when PIE duplicates the persistent level.
@@ -466,7 +541,7 @@ private:
         {
             return;
         }
-        for (int32 Slot = 1; Slot <= SlotCount; ++Slot)
+        for (int32 Slot : SceneSlots(EditorWorld))
         {
             const FName Package = BoundPackage(EditorWorld, Slot);
             if (!Package.IsNone() && !FLevelUtils::FindStreamingLevel(EditorWorld, Package))
@@ -506,7 +581,7 @@ private:
         }
         LastWorld = World;
         HideDetachedProps(World, World);
-        for (int32 Index = 1; Index <= VPForeground::SlotCount; ++Index)
+        for (int32 Index : VPForeground::SceneSlots(World))
         {
             const auto Scene = VPForeground::ResolveScene(World, Index);
             if (Scene.Level && Scene.Level->bIsVisible)
@@ -519,10 +594,16 @@ private:
 
     void RunSceneCommand(const TArray<FString>& Args)
     {
-        if (Args.Num() == 1 && Args[0].Len() == 1 && Args[0][0] >= TEXT('0') && Args[0][0] <= TEXT('4'))
+        int32 Requested = -1;
+        if (Args.Num() == 1 && !Args[0].IsEmpty() && Args[0].Len() <= 9
+            && Algo::AllOf(Args[0], [](TCHAR Ch) { return FChar::IsDigit(Ch); })
+            && LexTryParseString(Requested, *Args[0])
+            && (Requested == 0 || VPForeground::SceneSlots(VPForeground::GetWorld()).Contains(Requested)))
         {
-            SwitchScene(Args[0][0] - TEXT('0'));
+            SwitchScene(Requested);
+            return;
         }
+        VPForeground::Report(TEXT("请输入列表中的场景编号。VP.Scene 0 可卸载全部布景。"));
     }
 
     UWorld* GetEditingWorld()
@@ -553,19 +634,44 @@ private:
             })));
     }
 
-    TSharedRef<SDockTab> SpawnTab(const FSpawnTabArgs&)
+    void EditSceneEntry(int32 Slot)
     {
-        if (UWorld* World = VPForeground::GetWorld(); LastWorld.Get() != World)
+        using namespace VPForeground;
+        UWorld* World = GetEditingWorld();
+        if (!World || bUpdating) return;
+        if (FLevelUtils::IsLevelLocked(World->PersistentLevel))
         {
-            ReadActiveSlot(World);
+            Report(TEXT("请先解锁主关卡。"));
+            return;
         }
-        const auto Switches = SNew(SVerticalBox);
-        const auto BindingSlots = SNew(SHorizontalBox);
-        for (int32 Slot = 1; Slot <= VPForeground::SlotCount; ++Slot)
+        const FSceneChoice Choice = ShowSceneDialog(World, Slot, Tab.Pin());
+        if (!Choice.Slot || World != GetWorld()) return;
+        RebuildRows(SceneSlots(World));
+        if (!Slot) BindingSlot = Choice.Slot;
+        if (Choice.bSwitch)
         {
-            Switches->AddSlot().AutoHeight().Padding(0, 0, 0, 4)
-            [
-                SNew(SButton)
+            // Level unloading may clear undo history. Registration is already
+            // complete, so a blocked switch leaves an entry the user can retry.
+            SwitchScene(Choice.Slot);
+            return;
+        }
+        Report(FString::Printf(TEXT("已%s %02d  %s。保存主关卡后保留。"),
+            Slot ? TEXT("改名") : TEXT("添加"), Choice.Slot, *SceneLabel(World, Choice.Slot)), true);
+    }
+
+    void RebuildRows(const TArray<int32>& Slots)
+    {
+        const auto Switches = SceneRows.Pin();
+        const auto BindingSlots = BindingRows.Pin();
+        if (!Switches || !BindingSlots || DisplayedSlots == Slots) return;
+        DisplayedSlots = Slots;
+        if (!Slots.Contains(BindingSlot)) BindingSlot = 1;
+        if (ActiveSlot && !Slots.Contains(ActiveSlot)) ActiveSlot = 0;
+        Switches->ClearChildren();
+        BindingSlots->ClearChildren();
+        for (int32 Slot : Slots)
+        {
+            const auto SwitchButton = SNew(SButton)
                 .ContentPadding(FMargin(9, 5))
                 .IsEnabled_Lambda([this]() { return !bUpdating && VPForeground::GetWorld(); })
                 .ToolTipText_Lambda([Slot]()
@@ -580,11 +686,10 @@ private:
                     SNew(SHorizontalBox)
                     + SHorizontalBox::Slot().FillWidth(1)
                     [
-                        SNew(STextBlock).Text_Lambda([Slot]()
+                        SNew(STextBlock).OverflowPolicy(ETextOverflowPolicy::Ellipsis).Text_Lambda([Slot]()
                         {
-                            UWorld* World = VPForeground::GetWorld();
-                            const FName Package = World ? VPForeground::BoundPackage(World, Slot) : NAME_None;
-                            return FText::FromString(FString::Printf(TEXT("%02d    %s"), Slot, *VPForeground::SlotLabel(Slot, Package)));
+                            return FText::FromString(FString::Printf(TEXT("%02d    %s"), Slot,
+                                *VPForeground::SceneLabel(VPForeground::GetWorld(), Slot)));
                         })
                     ]
                     + SHorizontalBox::Slot().AutoWidth().Padding(12, 0, 0, 0)
@@ -601,9 +706,20 @@ private:
                                 : LOCTEXT("Hidden", "已加载 · 隐藏");
                         })
                     ]
+                ];
+            Switches->AddSlot().AutoHeight().Padding(0, 0, 0, 4)
+            [
+                SNew(SHorizontalBox)
+                + SHorizontalBox::Slot().FillWidth(1)[SwitchButton]
+                + SHorizontalBox::Slot().AutoWidth().Padding(5, 0, 0, 0)
+                [
+                    SNew(SButton).ContentPadding(FMargin(8, 5)).Text(LOCTEXT("RenameScene", "改名"))
+                    .ToolTipText(LOCTEXT("LabelOnly", "仅修改面板显示名，保留关卡路径和前景关联。"))
+                    .IsEnabled_Lambda([this]() { return !bUpdating && VPForeground::GetWorld(); })
+                    .OnClicked_Lambda([this, Slot]() { EditSceneEntry(Slot); return FReply::Handled(); })
                 ]
             ];
-            BindingSlots->AddSlot().AutoWidth().Padding(0, 0, 6, 0)
+            BindingSlots->AddSlot().Padding(0, 0, 6, 4)
             [
                 SNew(SButton)
                 .Text_Lambda([this, Slot]()
@@ -622,6 +738,18 @@ private:
             ];
         }
 
+    }
+
+    TSharedRef<SDockTab> SpawnTab(const FSpawnTabArgs&)
+    {
+        UWorld* World = VPForeground::GetWorld();
+        if (LastWorld.Get() != World) ReadActiveSlot(World);
+        const auto Switches = SNew(SVerticalBox);
+        const auto BindingSlots = SNew(SWrapBox).UseAllottedSize(true);
+        SceneRows = Switches;
+        BindingRows = BindingSlots;
+        DisplayedSlots.Reset();
+        RebuildRows(VPForeground::SceneSlots(World));
         const auto Result = SNew(SDockTab).TabRole(ETabRole::NomadTab)
         [
             SNew(SBox).Padding(12.f)
@@ -632,7 +760,17 @@ private:
                 SNew(SVerticalBox)
                 + SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 6)
                 [
-                    SNew(STextBlock).Text(LOCTEXT("Sets", "切换布景 · 仅加载所选场景"))
+                    SNew(SHorizontalBox)
+                    + SHorizontalBox::Slot().FillWidth(1).VAlign(VAlign_Center)
+                    [ SNew(STextBlock).Text(LOCTEXT("Sets", "切换布景")) ]
+                    + SHorizontalBox::Slot().AutoWidth()
+                    [
+                        SNew(SButton).ButtonStyle(FAppStyle::Get(), "PrimaryButton")
+                        .ContentPadding(FMargin(10, 5)).Text(LOCTEXT("ImportScene", "＋ 导入关卡…"))
+                        .ToolTipText(LOCTEXT("ImportSceneTip", "从工程中选择地图并命名，追加到布景列表。"))
+                        .IsEnabled_Lambda([this]() { return !bUpdating && VPForeground::GetWorld(); })
+                        .OnClicked_Lambda([this]() { EditSceneEntry(0); return FReply::Handled(); })
+                    ]
                 ]
                 + SVerticalBox::Slot().AutoHeight() [ Switches ]
                 + SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 6)
@@ -650,6 +788,7 @@ private:
                 + SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 4)
                 [
                     SNew(SButton).Text(LOCTEXT("Move", "创建或更新棚内副本"))
+                    .ToolTipText(LOCTEXT("LinkTreeTip", "递归处理选中物体和所有挂接子物体，跳过灯光。父子同时选中只处理一次。"))
                     .OnClicked_Lambda([this]() { LinkSelected(); return FReply::Handled(); })
                 ]
                 + SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 4)
@@ -733,7 +872,7 @@ private:
             }
         }
         const FName Package = Instance ? NAME_None : Stream->GetWorldAssetPackageFName();
-        for (int32 Slot = 1; Slot <= SlotCount; ++Slot)
+        for (int32 Slot : SceneSlots(World))
         {
             const auto Existing = ResolveScene(World, Slot);
             const bool bSame = Instance ? Existing.Instance == Instance : BoundPackage(World, Slot) == Package;
@@ -881,7 +1020,7 @@ private:
         }
 
         FSceneSwitch Plan;
-        for (int32 Index = 1; Index <= SlotCount; ++Index)
+        for (int32 Index : SceneSlots(World))
         {
             const FName Package = BoundPackage(World, Index);
             if (!Package.IsNone())
@@ -925,7 +1064,7 @@ private:
             return;
         }
         GEditor->SelectNone(false, true, false);
-        for (int32 Index = 1; Index <= SlotCount; ++Index)
+        for (int32 Index : SceneSlots(World))
         {
             const FContentScene Scene = ResolveScene(World, Index);
             const bool bShow = Index == Slot;
@@ -949,7 +1088,7 @@ private:
         ActiveSlot = Slot;
         if (Slot) BindingSlot = Slot;
         Refresh(World);
-        Report(Slot ? FString::Printf(TEXT("已切换到 %s"), *SlotLabel(Slot, BoundPackage(World, Slot)))
+        Report(Slot ? FString::Printf(TEXT("已切换到 %s"), *SceneLabel(World, Slot))
                     : TEXT("美术布景已卸载，摄影棚和拍摄设备已保留。"), true);
     }
 
@@ -960,6 +1099,8 @@ private:
             if (UWorld* World = VPForeground::GetWorld(); World && World->PersistentLevel && World->GetWorldSettings(false, false))
             {
                 if (LastWorld.Get() != World) ReadActiveSlot(World);
+                if (SceneRows.IsValid()) RebuildRows(VPForeground::SceneSlots(World));
+                PlaneNavigation.Update(World);
                 Refresh(World);
             }
         }
@@ -975,7 +1116,7 @@ private:
         FHiddenActors Desired;
         TMap<TWeakObjectPtr<AActor>, FTransform> NextPoses;
         int32 Aligned = 0;
-        for (int32 Slot = 1; Slot <= SlotCount; ++Slot)
+        for (int32 Slot : SceneSlots(World))
         {
             const auto Props = StudioProps(World, Slot);
             if (Props.IsEmpty())
@@ -1005,6 +1146,13 @@ private:
             {
                 const FGuid Id = SourceId(*Prop, Slot);
                 AActor* Source = Sources.FindRef(Id);
+                if (IsForegroundLight(Prop)) continue;
+                // nDisplay only enumerates each hidden actor's own primitives.
+                // Include generated ChildActorComponents, but not independently
+                // attached actors whose foreground link may have been removed.
+                TArray<AActor*> Children;
+                Prop->GetAllChildActors(Children);
+                if (Source) Source->GetAllChildActors(Children);
                 for (auto* Screen : { Studio, Content })
                 {
                     if (auto* Config = Screen->GetConfigData())
@@ -1015,6 +1163,7 @@ private:
                         {
                             Hidden.Add(Source);
                         }
+                        for (AActor* Child : Children) Hidden.Add(Child);
                     }
                 }
                 if (!Scene.Level->bIsVisible || FLevelUtils::IsLevelLocked(Prop))
@@ -1045,6 +1194,11 @@ private:
                 const FTransform Target = ToStudio(Pose, FTransform::Identity,
                     Content->GetActorTransform(), Studio->GetActorTransform());
                 UpdateTransform(*Prop, Target);
+                // PostEditMove may reconstruct embedded lights on the copied blueprint.
+                if (Source && IsLinkedCopy(*Prop, Slot))
+                {
+                    DisableCopyLights(Prop);
+                }
                 if (Slot == ForceSlot)
                 {
                     ++Aligned;
@@ -1089,17 +1243,19 @@ private:
             Report(TEXT("请选中要添加的道具，并确认摄影棚主关卡可编辑。"));
             return;
         }
-        for (AActor* Actor : Selection)
+        const auto Sources = ForegroundSources(Selection);
+        if (Sources.IsEmpty())
         {
-            TInlineComponentArray<UStaticMeshComponent*> Meshes(Actor);
-            const bool bHasMesh = Meshes.ContainsByPredicate([](const UStaticMeshComponent* Mesh)
-            {
-                return Mesh->GetStaticMesh() != nullptr;
-            });
-            if (!bHasMesh || Actor->IsA<ADisplayClusterRootActor>() || Actor->IsA<ALevelInstance>()
+            Report(TEXT("没有可复制的前景道具。灯光不会生成棚内副本。"));
+            return;
+        }
+        for (AActor* Actor : Sources)
+        {
+            if (!Actor->GetRootComponent() || !Actor->IsEditable() || Actor->HasAnyFlags(RF_Transient)
+                || Actor->IsA<ADisplayClusterRootActor>() || Actor->IsA<ALevelInstance>() || Actor->IsA<AWorldSettings>()
                 || Actor->GetLevel() != Scene.Level || !Actor->GetActorGuid().IsValid() || FLevelUtils::IsLevelLocked(Actor))
             {
-                Report(FString::Printf(TEXT("请在当前内容场景选择带静态网格的可编辑道具。请检查 %s。"),
+                Report(FString::Printf(TEXT("所选物体和挂接子物体必须是当前布景内可编辑的道具。请检查 %s。"),
                     *Actor->GetActorLabel()));
                 return;
             }
@@ -1114,21 +1270,20 @@ private:
         }
         int32 Created = 0;
         int32 Failed = 0;
-        for (AActor* Actor : Selection)
+        for (AActor* Actor : Sources)
         {
             const FGuid Id = Actor->GetActorGuid();
             if (Existing.Contains(Id))
             {
                 continue;
             }
-            TArray<AActor*> Copies;
-            UEditorLevelUtils::CopyActorsToLevel({Actor}, World->PersistentLevel, false, false, true, &Copies);
-            if (Copies.Num() != 1 || !IsValid(Copies[0]) || Copies[0]->GetLevel() != World->PersistentLevel)
+            AActor* Prop = CopyForegroundActor(Actor, World->PersistentLevel);
+            if (!Prop)
             {
                 ++Failed;
+                UE_LOG(LogTemp, Warning, TEXT("VP foreground: could not copy %s"), *Actor->GetPathName());
                 continue;
             }
-            AActor* Prop = Copies[0];
             Prop->DetachFromActor(FDetachmentTransformRules::KeepWorldTransform);
             SetTag(*Prop, FName(*(LinkPrefix(ActiveSlot) + Id.ToString(EGuidFormats::Digits))), true);
             Prop->SetActorLabel(FString::Printf(TEXT("VP_FG%d_%s"), ActiveSlot, *Actor->GetActorLabel()));
@@ -1145,7 +1300,7 @@ private:
         Refresh(World, ActiveSlot);
         GEditor->RedrawLevelEditingViewports();
         Report(FString::Printf(TEXT("场景 %d：新建 %d 个副本，更新 %d 个，失败 %d 个。"),
-            ActiveSlot, Created, Selection.Num() - Created - Failed, Failed), Failed == 0);
+            ActiveSlot, Created, Sources.Num() - Created - Failed, Failed), Failed == 0);
     }
 
     void RemoveForeground(VPForeground::ERemovalScope Scope,
@@ -1213,7 +1368,7 @@ private:
         }
 
         TGuardValue<bool> Guard(bUpdating, true);
-        const FString Label = Scene.Instance ? Scene.Instance->GetActorLabel() : SlotLabel(Slot, BoundPackage(World, Slot));
+        const FString Label = SceneLabel(World, Slot);
         if (bClear && !Confirm(FText::Format(LOCTEXT("ClearQuestion",
             "确定删除场景 {0}「{1}」的全部 {2} 个棚内副本吗？\n\n保留虚拟场景原件和其他场景的前景。{3}"),
             Slot, FText::FromString(Label), Targets.Num(), FText::FromString(Notice))))
@@ -1305,6 +1460,126 @@ bool FVPForegroundAlignmentTest::RunTest(const FString& Parameters)
     }
     return true;
 }
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVPSceneImportTest, "VP.ForegroundEditor.SceneImport",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVPSceneImportTest::RunTest(const FString& Parameters)
+{
+    using namespace VPForeground;
+    UWorld* World = VPForeground::GetWorld();
+    const FString Fixture(TEXT("/Game/VPQATest/ImportHost"));
+    if (!FParse::Param(FCommandLine::Get(), TEXT("VPSceneImportTest")) || !FApp::IsUnattended()
+        || !World || World->GetOutermost()->GetName() != Fixture || FString(FApp::GetProjectName()) != TEXT("HostProject"))
+    {
+        AddInfo(TEXT("Requires the disposable ImportHost fixture and -VPSceneImportTest."));
+        return true;
+    }
+    auto& Module = FModuleManager::GetModuleChecked<FVPForegroundEditorModule>("VPForegroundEditor");
+    const auto Panel = FGlobalTabmanager::Get()->TryInvokeTab(TabName);
+    if (!TestTrue(TEXT("Open the switching panel"), Panel.IsValid())) return false;
+    const FName Map(TEXT("/Game/VPQATest/ImportSet5"));
+    int32 Id = 0;
+    if (FParse::Param(FCommandLine::Get(), TEXT("VPCheckReopen")))
+    {
+        TestEqual(TEXT("Saved names survive restarting the editor"), SceneLabel(World, 5), FString(TEXT("大厅 · 夜")));
+        TestEqual(TEXT("All slots restored"), Module.DisplayedSlots.Num(), 10);
+        TestEqual(TEXT("Restored active set"), Module.ActiveSlot, 10);
+        Module.RunSceneCommand({TEXT("5")});
+        TestTrue(TEXT("Previously unloaded set remains usable"), ResolveScene(World, 5).Level != nullptr);
+        return true;
+    }
+    const auto OriginalTags = World->GetWorldSettings()->Tags;
+    auto& Slate = FSlateApplication::Get();
+    // Exercise the actual Slate list. Merely opening the modal and calling
+    // SaveSceneEntry by package name would also pass with an empty picker.
+    auto FindWidget = [](auto&& Self, const TSharedRef<SWidget>& Root, FName Type) -> TSharedPtr<SWidget>
+    {
+        if (Root->GetType() == Type) return Root;
+        FChildren* Children = Root->GetChildren();
+        for (int32 I = 0; I < Children->Num(); ++I)
+        {
+            if (auto Match = Self(Self, Children->GetChildAt(I), Type)) return Match;
+        }
+        return nullptr;
+    };
+    const double Deadline = FPlatformTime::Seconds() + 12.0;
+    FName SearchTarget;
+    bool bPickedMap = false;
+    bool bCheckedWidgets = false;
+    const auto CheckPicker = Slate.GetOnModalLoopTickEvent().AddLambda([&](float Delta)
+    {
+        const auto Modal = Slate.GetActiveModalWindow();
+        if (!Modal) return;
+        if (FPlatformTime::Seconds() >= Deadline)
+        {
+            Modal->RequestDestroyWindow();
+            return;
+        }
+        const auto View = StaticCastSharedPtr<SAssetView>(FindWidget(FindWidget, Modal.ToSharedRef(), TEXT("SAssetView")));
+        const auto Search = StaticCastSharedPtr<SAssetSearchBox>(FindWidget(FindWidget, Modal.ToSharedRef(), TEXT("SAssetSearchBox")));
+        if (!bCheckedWidgets)
+        {
+            TestTrue(TEXT("Asset list widget exists"), View.IsValid());
+            TestTrue(TEXT("Asset search widget exists"), Search.IsValid());
+            bCheckedWidgets = true;
+        }
+        if (!View || !Search) return;
+        // NullRHI automation may skip painting the modal and ticking its list.
+        if (View->GetCachedGeometry().GetLocalSize().IsNearlyZero())
+            View->Tick(FGeometry::MakeRoot(FVector2D(720, 330), FSlateLayoutTransform()), FSlateApplication::Get().GetCurrentTime(), Delta);
+        View->AdjustActiveSelection(0);
+        const auto Selected = View->GetSelectedAssets();
+        if (Selected.Num() != 1) return;
+        if (SearchTarget.IsNone())
+        {
+            SearchTarget = Selected[0].PackageName == Map ? FName(TEXT("/Game/VPQATest/ImportSet9")) : Map;
+            View->ClearSelection();
+            Search->SetText(FText::FromString(FPackageName::GetShortName(SearchTarget)));
+        }
+        else if (Selected[0].PackageName == SearchTarget)
+        {
+            bPickedMap = true;
+            AddInfo(FString::Printf(TEXT("Selected map from search results: %s"), *SearchTarget.ToString()));
+            Modal->RequestDestroyWindow();
+        }
+    });
+    Module.EditSceneEntry(0);
+    Slate.GetOnModalLoopTickEvent().Remove(CheckPicker);
+    TestFalse(TEXT("Project map picker has selectable rows before searching"), SearchTarget.IsNone());
+    TestTrue(TEXT("Search and select a nested project map in the picker"), bPickedMap);
+    TestFalse(TEXT("Reject self"), SaveSceneEntry(World, 0, FName(*Fixture), TEXT("Self"), Id).IsEmpty());
+    TestFalse(TEXT("Reject rig"), SaveSceneEntry(World, 0, TEXT("/Game/VPQATest/YY_LED_Rig"), TEXT("LED"), Id).IsEmpty());
+    TestFalse(TEXT("Reject missing package"), SaveSceneEntry(World, 0, TEXT("/Game/VPQATest/Absent"), TEXT("X"), Id).IsEmpty());
+    TestFalse(TEXT("Reject empty name"), SaveSceneEntry(World, 0, Map, TEXT("  "), Id).IsEmpty());
+    TestTrue(TEXT("Cancel and validation preserve settings"), OriginalTags == World->GetWorldSettings()->Tags);
+    for (int32 N = 5; N <= 10; ++N)
+    {
+        FName Package(*FString::Printf(TEXT("/Game/VPQATest/ImportSet%d"), N));
+        const FString Issue = SaveSceneEntry(World, 0, Package, FString::Printf(TEXT("测试布景 %d"), N), Id);
+        if (!TestTrue(*FString::Printf(TEXT("Register %d: %s"), N, *Issue), Issue.IsEmpty() && Id == N)) return false;
+    }
+    Module.Tick(0.2f);
+    TestEqual(TEXT("Rows appended without reopening tab"), Module.DisplayedSlots.Num(), 10);
+    TestTrue(TEXT("Registration alone loads nothing"), World->GetStreamingLevels().IsEmpty());
+    TestFalse(TEXT("No duplicate map"), SaveSceneEntry(World, 0, Map, TEXT("New"), Id).IsEmpty());
+    TestFalse(TEXT("No duplicate label"), SaveSceneEntry(World, 5, NAME_None, TEXT("测试布景 6"), Id).IsEmpty());
+    TestTrue(TEXT("Rename by stable ID"), SaveSceneEntry(World, 5, NAME_None, TEXT("  大厅 · 夜  "), Id).IsEmpty());
+    TestEqual(TEXT("Rename retains package"), BoundPackage(World, 5), Map);
+    TestTrue(TEXT("Undo rename"), GEditor->UndoTransaction());
+    TestEqual(TEXT("Undo restores display label"), SceneLabel(World, 5), FString(TEXT("测试布景 5")));
+    TestTrue(TEXT("Redo rename"), GEditor->RedoTransaction());
+    Module.SwitchScene(5);
+    const FContentScene First = ResolveScene(World, 5);
+    if (!TestNotNull(TEXT("Open newly added map"), First.Level)) return false;
+    TestTrue(TEXT("Match existing production offset"), First.Host->LevelTransform.GetLocation().Equals(FVector(100000, 0, 0)));
+    Module.SwitchScene(0);
+    TestTrue(TEXT("Unload new scene"), World->GetStreamingLevels().IsEmpty());
+    Module.RunSceneCommand({TEXT("10")});
+    TestTrue(TEXT("Two-digit slot loads alone"), ResolveScene(World, 10).Level && World->GetStreamingLevels().Num() == 1);
+    TestTrue(TEXT("Persist fixture"), UEditorLoadingAndSavingUtils::SaveMap(World, Fixture));
+    return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVPForegroundLinkTest, "VP.ForegroundEditor.SublevelLink",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
@@ -1448,6 +1723,81 @@ bool FVPForegroundLinkTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("Undo clear"), GEditor->UndoTransaction());
     Module.Tick(0.2f);
     TestEqual(TEXT("One undo restores all cleared props"), StudioProps(World, 4).Num(), Count);
+
+    // A console already linked before its mesh parts and lamps were attached.
+    Spawn.OverrideLevel = Level;
+    TArray<AActor*> Tree{Source};
+    for (int32 Index = 0; Index < 3; ++Index)
+    {
+        auto* Part = World->SpawnActor<AStaticMeshActor>(Spawn);
+        Part->GetStaticMeshComponent()->SetStaticMesh(Source->GetStaticMeshComponent()->GetStaticMesh());
+        Part->SetActorLocation(Source->GetActorLocation() + FVector(30 * Index, 50, 25));
+        // A light in the middle of the tree must not prune its mesh descendants.
+        if (Index == 1) Part->GetStaticMeshComponent()->SetMobility(EComponentMobility::Movable);
+        TestTrue(TEXT("Attach console part"), Part->AttachToActor(Index == 1 ? Tree[2] : Source,
+            FAttachmentTransformRules::KeepWorldTransform));
+        auto* Lamp = World->SpawnActor<APointLight>(Spawn);
+        Lamp->SetActorLocation(Part->GetActorLocation() + FVector(10, 0, 40));
+        TestTrue(TEXT("Attach grandchild lamp"), Lamp->AttachToActor(Part, FAttachmentTransformRules::KeepWorldTransform));
+        Tree.Add(Part);
+        Tree.Add(Lamp);
+    }
+    UPointLightComponent* Embedded = NewObject<UPointLightComponent>(Tree[1]);
+    Tree[1]->AddInstanceComponent(Embedded);
+    Embedded->SetupAttachment(Tree[1]->GetRootComponent());
+    Embedded->RegisterComponent();
+    TestTrue(TEXT("A standalone lamp is ignored"), ForegroundSources({Tree[6]}).IsEmpty());
+    GEditor->SelectNone(false, true, false);
+    GEditor->SelectActor(Source, true, true);
+    const bool bWasGroupingActive = UActorGroupingUtils::IsGroupingActive();
+    UActorGroupingUtils::SetGroupingActive(false);
+    Module.LinkSelected();
+    TestFalse(TEXT("Copy restores disabled editor grouping"), UActorGroupingUtils::IsGroupingActive());
+    UActorGroupingUtils::SetGroupingActive(bWasGroupingActive);
+    TestEqual(TEXT("Only the three mesh descendants are added"), StudioProps(World, 4).Num(), Count + 3);
+    TestTrue(TEXT("Expansion leaves original selection intact"), SelectedActors() == TArray<AActor*>{Source});
+    GEditor->SelectActor(Tree[1], true, false);
+    GEditor->SelectActor(Tree[2], true, true);
+    Module.LinkSelected();
+    const auto Linked = StudioProps(World, 4);
+    TestEqual(TEXT("Overlapping selections reuse their copies"), Linked.Num(), Count + 3);
+    TestEqual(TEXT("Original multi-selection restored"), SelectedActors().Num(), 3);
+    Source->AddActorWorldOffset(FVector(63, -41, 7));
+    Source->SetActorRotation(FRotator(0, -20, 0));
+    Module.Tick(0.2f);
+    for (int32 Index = 0; Index < Tree.Num(); ++Index)
+    {
+        AActor* Item = Tree[Index];
+        AActor* const* Found = Linked.FindByPredicate([&](AActor* Candidate)
+        {
+            return SourceId(*Candidate, 4) == Item->GetActorGuid();
+        });
+        if (Item->IsA<APointLight>())
+        {
+            TestNull(TEXT("No foreground copy of a light"), Found);
+            TestFalse(TEXT("Original light stays out of the exclusion list"),
+                Remote->GetConfigData()->StageSettings.HideList.AutoAddedActors.Contains(Item));
+            TestTrue(TEXT("Light attachment preserved"), Item->GetAttachParentActor() == Tree[Index - 1]);
+            continue;
+        }
+        if (!TestNotNull(TEXT("Every mesh has its own link"), Found)) return false;
+        TestTrue(TEXT("Retain the original mesh actor type"), (*Found)->GetClass() == Item->GetClass());
+        if (Index == 1)
+        {
+            TestTrue(TEXT("Original built-in lamp remains enabled"), Embedded->bAffectsWorld);
+            const auto* CopiedLamp = (*Found)->FindComponentByClass<ULightComponentBase>();
+            TestTrue(TEXT("A built-in lamp cannot light the studio"), !CopiedLamp || !CopiedLamp->bAffectsWorld);
+        }
+        TestTrue(TEXT("Map every descendant into the studio"), (*Found)->GetActorTransform().Equals(
+            ToStudio(Item->GetActorTransform(), FTransform::Identity, Remote->GetActorTransform(), Studio->GetActorTransform())));
+        TestTrue(TEXT("All linked sources excluded from nDisplay"),
+            Remote->GetConfigData()->StageSettings.HideList.AutoAddedActors.Contains(Item));
+        if (Index > 0)
+        {
+            TestTrue(TEXT("Original attachments preserved"),
+                Item->GetAttachParentActor() == (Index == 3 ? Tree[2] : Source));
+        }
+    }
     Panel->RequestCloseTab();
     return true;
 }
