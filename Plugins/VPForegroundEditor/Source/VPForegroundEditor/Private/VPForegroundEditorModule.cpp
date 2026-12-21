@@ -35,6 +35,7 @@
 #include "HAL/IConsoleManager.h"
 #include "Misc/ScopedSlowTask.h"
 #include "VPSceneSwitch.h"
+#include "VPSceneBudget.h"
 #include "VPSceneCatalog.h"
 #include "VPPlaneNavigation.h"
 #include "Widgets/Layout/SScrollBox.h"
@@ -485,6 +486,7 @@ public:
         TickHandle = FTSTicker::GetCoreTicker().AddTicker(
             FTickerDelegate::CreateRaw(this, &FVPForegroundEditorModule::Tick), 0.2f);
         FEditorDelegates::PostPIEStarted.AddRaw(this, &FVPForegroundEditorModule::OnPreviewStarted);
+        FEditorDelegates::EndPIE.AddRaw(this, &FVPForegroundEditorModule::OnPreviewEnded);
         FGlobalTabmanager::Get()->RegisterNomadTabSpawner(VPForeground::TabName,
             FOnSpawnTab::CreateRaw(this, &FVPForegroundEditorModule::SpawnTab))
             .SetDisplayName(LOCTEXT("Tab", "VP 前景工具"))
@@ -504,6 +506,9 @@ public:
         IConsoleManager::Get().UnregisterConsoleObject(NavCommand);
         PlaneNavigation.Reset();
         FEditorDelegates::PostPIEStarted.RemoveAll(this);
+        FEditorDelegates::EndPIE.RemoveAll(this);
+        PreviewBudget.Reset();
+        EditorBudget.Reset();
         VPForeground::ApplyExclusions(OwnedExclusions, {});
         if (Tab.IsValid())
         {
@@ -520,6 +525,8 @@ private:
     IConsoleObject* SceneCommand = nullptr;
     IConsoleObject* NavCommand = nullptr;
     VPForeground::FPlaneNavigation PlaneNavigation;
+    VPForeground::FSceneBudget EditorBudget;
+    VPForeground::FSceneBudget PreviewBudget;
     FTSTicker::FDelegateHandle TickHandle;
     VPForeground::FHiddenActors OwnedExclusions;
     TMap<TWeakObjectPtr<AActor>, FTransform> LastSourcePoses;
@@ -566,8 +573,14 @@ private:
     {
         if (GEditor && GEditor->PlayWorld)
         {
+            PreviewBudget.Update(GEditor->GetEditorWorldContext().World(), GEditor->PlayWorld);
             HideDetachedProps(GEditor->GetEditorWorldContext().World(), GEditor->PlayWorld);
         }
+    }
+
+    void OnPreviewEnded(bool)
+    {
+        PreviewBudget.Reset();
     }
 
     void ReadActiveSlot(UWorld* World)
@@ -1113,6 +1126,7 @@ private:
     {
         using namespace VPForeground;
         TGuardValue<bool> Guard(bUpdating, true);
+        if (!IsRunningCommandlet()) EditorBudget.Update(World, World);
         FHiddenActors Desired;
         TMap<TWeakObjectPtr<AActor>, FTransform> NextPoses;
         int32 Aligned = 0;
@@ -1484,6 +1498,7 @@ bool FVPSceneImportTest::RunTest(const FString& Parameters)
         TestEqual(TEXT("Saved names survive restarting the editor"), SceneLabel(World, 5), FString(TEXT("大厅 · 夜")));
         TestEqual(TEXT("All slots restored"), Module.DisplayedSlots.Num(), 10);
         TestEqual(TEXT("Restored active set"), Module.ActiveSlot, 10);
+        TestTrue(TEXT("Restored set activates the preview budget"), Module.EditorBudget.IsActive());
         Module.RunSceneCommand({TEXT("5")});
         TestTrue(TEXT("Previously unloaded set remains usable"), ResolveScene(World, 5).Level != nullptr);
         return true;
@@ -1561,6 +1576,7 @@ bool FVPSceneImportTest::RunTest(const FString& Parameters)
     Module.Tick(0.2f);
     TestEqual(TEXT("Rows appended without reopening tab"), Module.DisplayedSlots.Num(), 10);
     TestTrue(TEXT("Registration alone loads nothing"), World->GetStreamingLevels().IsEmpty());
+    TestFalse(TEXT("Unloaded scenes do not activate preview restrictions"), Module.EditorBudget.IsActive());
     TestFalse(TEXT("No duplicate map"), SaveSceneEntry(World, 0, Map, TEXT("New"), Id).IsEmpty());
     TestFalse(TEXT("No duplicate label"), SaveSceneEntry(World, 5, NAME_None, TEXT("测试布景 6"), Id).IsEmpty());
     TestTrue(TEXT("Rename by stable ID"), SaveSceneEntry(World, 5, NAME_None, TEXT("  大厅 · 夜  "), Id).IsEmpty());
@@ -1568,12 +1584,18 @@ bool FVPSceneImportTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("Undo rename"), GEditor->UndoTransaction());
     TestEqual(TEXT("Undo restores display label"), SceneLabel(World, 5), FString(TEXT("测试布景 5")));
     TestTrue(TEXT("Redo rename"), GEditor->RedoTransaction());
+    IConsoleVariable* SkySamples = IConsoleManager::Get().FindConsoleVariable(TEXT("r.RayTracing.SkyLight.SamplesPerPixel"));
+    const int32 OriginalSamples = SkySamples ? SkySamples->GetInt() : -1;
     Module.SwitchScene(5);
     const FContentScene First = ResolveScene(World, 5);
     if (!TestNotNull(TEXT("Open newly added map"), First.Level)) return false;
+    TestTrue(TEXT("Preview restrictions active on imported map"), Module.EditorBudget.IsActive());
+    if (SkySamples) TestEqual(TEXT("No ray-traced skylight"), SkySamples->GetInt(), 0);
     TestTrue(TEXT("Match existing production offset"), First.Host->LevelTransform.GetLocation().Equals(FVector(100000, 0, 0)));
     Module.SwitchScene(0);
     TestTrue(TEXT("Unload new scene"), World->GetStreamingLevels().IsEmpty());
+    TestFalse(TEXT("Studio alone releases the preview budget"), Module.EditorBudget.IsActive());
+    if (SkySamples) TestEqual(TEXT("Restore previous skylight setting"), SkySamples->GetInt(), OriginalSamples);
     Module.RunSceneCommand({TEXT("10")});
     TestTrue(TEXT("Two-digit slot loads alone"), ResolveScene(World, 10).Level && World->GetStreamingLevels().Num() == 1);
     TestTrue(TEXT("Persist fixture"), UEditorLoadingAndSavingUtils::SaveMap(World, Fixture));

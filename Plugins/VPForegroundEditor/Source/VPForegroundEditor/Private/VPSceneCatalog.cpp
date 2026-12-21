@@ -245,7 +245,7 @@ FSceneChoice ShowSceneDialog(UWorld* World, int32 Slot, const TSharedPtr<SWidget
     Body->AddSlot().AutoHeight().Padding(0, 8, 0, 12)
     [
         SNew(STextBlock).AutoWrapText(true)
-        .Text(bAdd ? LOCTEXT("Note", "只登记场景入口，不复制或改名地图文件。切换会卸载当前布景。保存主关卡后保留入口。")
+        .Text(bAdd ? LOCTEXT("Note", "加载后自动启用低负载软件 Lumen 预演，原地图保持不变。切换会卸载当前布景。保存主关卡后保留入口。")
                     : LOCTEXT("RenameNote", "名称保存在主关卡中，原关卡文件名保持不变。"))
     ];
     auto Submit = [Host, Slot, Input, Package, Choice, WeakWindow](bool bSwitch)
