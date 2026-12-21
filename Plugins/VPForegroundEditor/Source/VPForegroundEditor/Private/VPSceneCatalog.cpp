@@ -24,6 +24,12 @@ namespace
 {
 constexpr TCHAR MapKey[] = TEXT("VPForeground.Level.");
 constexpr TCHAR LabelKey[] = TEXT("VPForeground.SceneName.");
+constexpr TCHAR RemovedKey[] = TEXT("VPForeground.Removed.");
+
+FString RemovedPrefix(int32 Slot)
+{
+    return FString::Printf(TEXT("%s%d:"), RemovedKey, Slot);
+}
 
 FString LabelPrefix(int32 Slot)
 {
@@ -64,21 +70,29 @@ FName BoundPackage(UWorld* World, int32 Slot)
     return FName(*ReadTag(World, LevelPrefix(Slot)));
 }
 
-TArray<int32> SceneSlots(UWorld* World)
+TArray<int32> SceneSlots(UWorld* World, TMap<int32, FName>* Removed)
 {
     TArray<int32> Result{1, 2, 3, 4};
+    if (Removed) Removed->Reset();
     auto* Settings = World && World->PersistentLevel ? World->GetWorldSettings(false, false) : nullptr;
     if (!Settings) return Result;
     for (FName Tag : Settings->Tags)
     {
         FString Value = Tag.ToString();
-        if (!Value.RemoveFromStart(MapKey) && !Value.RemoveFromStart(LabelKey)) continue;
+        const bool bRemoved = Value.RemoveFromStart(RemovedKey);
+        if (!bRemoved && !Value.RemoveFromStart(MapKey) && !Value.RemoveFromStart(LabelKey)) continue;
         FString Id;
         int32 Slot = 0;
         if (Value.Split(TEXT(":"), &Id, nullptr) && Id.Len() <= 9 && LexTryParseString(Slot, *Id)
-            && Slot > 4 && Id == FString::FromInt(Slot))
+            && Slot > 0 && Id == FString::FromInt(Slot))
         {
-            Result.AddUnique(Slot);
+            if (bRemoved)
+            {
+                // The original four slots exist even on maps with no tags.
+                Result.Remove(Slot);
+                if (Removed) Removed->Add(Slot, FName(*Value.Mid(Id.Len() + 1)));
+            }
+            else if (Slot > 4) Result.AddUnique(Slot);
         }
     }
     Result.Sort();
@@ -91,9 +105,8 @@ FString SceneLabel(UWorld* World, int32 Slot)
     return Label.IsEmpty() ? SlotLabel(Slot, BoundPackage(World, Slot)) : Label;
 }
 
-FString SaveSceneEntry(UWorld* World, int32 Slot, FName Package, FString Label, int32& SavedSlot)
+FString CatalogEditIssue(UWorld* World)
 {
-    SavedSlot = 0;
     if (!IsValid(World) || !GEditor || World != GEditor->GetEditorWorldContext().World()
         || GEditor->PlayWorld || GEditor->IsPlayingSessionInEditor() || GIsTransacting || UE::IsSavingPackage()
         || !World->PersistentLevel || !World->GetWorldSettings(false, false)
@@ -105,12 +118,40 @@ FString SaveSceneEntry(UWorld* World, int32 Slot, FName Package, FString Label, 
     {
         return TEXT("请先退出关卡实例编辑。");
     }
+    return {};
+}
+
+void RemoveSceneEntryTags(UWorld* World, int32 Slot)
+{
+    AWorldSettings* Settings = World->GetWorldSettings();
+    const FString Map = LevelPrefix(Slot);
+    const FString Label = LabelPrefix(Slot);
+    const FString Removed = RemovedPrefix(Slot);
+    const FName Package = BoundPackage(World, Slot);
+    const FScopedTransaction Transaction(LOCTEXT("DeleteEntry", "删除 VP 布景入口"));
+    Settings->Modify();
+    Settings->Tags.RemoveAll([&](FName Tag)
+    {
+        const FString Value = Tag.ToString();
+        return Value.StartsWith(Map) || Value.StartsWith(Label) || Value.StartsWith(Removed);
+    });
+    // Reserve the number and last placement for this map's props and screen bindings.
+    Settings->Tags.Add(FName(*(Removed + Package.ToString())));
+    Settings->MarkPackageDirty();
+}
+
+FString SaveSceneEntry(UWorld* World, int32 Slot, FName Package, FString Label, int32& SavedSlot)
+{
+    SavedSlot = 0;
+    const FString Issue = CatalogEditIssue(World);
+    if (!Issue.IsEmpty()) return Issue;
     Label.TrimStartAndEndInline();
     if (Label.IsEmpty() || Label.Len() > 64 || Label.Contains(TEXT("\n")) || Label.Contains(TEXT("\r")))
     {
         return TEXT("请填写 1 至 64 个字符的场景名称。");
     }
-    const TArray<int32> Slots = SceneSlots(World);
+    TMap<int32, FName> Removed;
+    const TArray<int32> Slots = SceneSlots(World, &Removed);
     const bool bAdd = Slot == 0;
     if (!bAdd && !Slots.Contains(Slot)) return TEXT("场景列表已改变，请重新打开。");
     for (int32 Id : Slots)
@@ -131,17 +172,23 @@ FString SaveSceneEntry(UWorld* World, int32 Slot, FName Package, FString Label, 
         if (ULevel::GetIsLevelPartitionedFromPackage(Package))
             return TEXT("世界分区地图无法作为普通流送子关卡加载，请选择非分区地图。");
 
-        Slot = Slots.Last() + 1;
+        int32 Last = Slots.IsEmpty() ? 4 : FMath::Max(4, Slots.Last());
+        for (const auto& Old : Removed) Last = FMath::Max(Last, Old.Key);
+        const int32* Previous = Removed.FindKey(Package);
+        Slot = Previous ? *Previous : Last + 1;
         Placement.Slot = Slot;
         Placement.Package = Package;
         // Match the production origin of the four existing sets, not the
         // movable camera/screen or the physical studio at the world origin.
         Placement.Transform.SetTranslation(FVector(100000.0, 0.0, 0.0));
+        if (Previous) Placement.Read(*World->GetWorldSettings());
         if (ULevelStreaming* Stream = FLevelUtils::FindStreamingLevel(World, Package))
         {
+            if (NestedOwner(Stream))
+                return TEXT("这个子关卡已经随布景加载，不能重复登记。");
             FSceneSwitch Plan;
-            const FString Issue = Plan.Prepare(World, Slot, Package, Stream, false);
-            if (!Issue.IsEmpty()) return Issue;
+            const FString Problem = Plan.Prepare(World, Slot, Package, Stream, false);
+            if (!Problem.IsEmpty()) return Problem;
             Placement = Plan.Outgoing[0];
         }
         if (Placement.Encode().Len() >= NAME_SIZE || Slot > 999999999)
@@ -152,6 +199,8 @@ FString SaveSceneEntry(UWorld* World, int32 Slot, FName Package, FString Label, 
     Settings->Modify();
     if (bAdd)
     {
+        const FString RemovedTag = RemovedPrefix(Slot);
+        Settings->Tags.RemoveAll([&](FName Tag) { return Tag.ToString().StartsWith(RemovedTag); });
         Settings->Tags.Add(FName(*(LevelPrefix(Slot) + Package.ToString())));
         Placement.Write(*Settings);
     }
@@ -183,6 +232,8 @@ FSceneChoice ShowSceneDialog(UWorld* World, int32 Slot, const TSharedPtr<SWidget
     {
         TSet<FName> Bound;
         for (int32 Id : SceneSlots(World)) Bound.Add(BoundPackage(World, Id));
+        for (ULevelStreaming* Stream : World->GetStreamingLevels())
+            if (NestedOwner(Stream)) Bound.Add(Stream->GetWorldAssetPackageFName());
         FAssetPickerConfig Config;
         Config.Filter.ClassPaths.Add(UWorld::StaticClass()->GetClassPathName());
         // SAssetPicker interprets PackagePaths as virtual content sources.
@@ -217,7 +268,7 @@ FSceneChoice ShowSceneDialog(UWorld* World, int32 Slot, const TSharedPtr<SWidget
         Body->AddSlot().AutoHeight().Padding(0, 0, 0, 8)
         [
             SNew(STextBlock).AutoWrapText(true)
-            .Text(LOCTEXT("PickerHint", "选择可用的普通关卡。已绑定布景、主关卡、LED 常驻层和世界分区地图已隐藏。"))
+            .Text(LOCTEXT("PickerHint", "请选择普通关卡。切换时会一并加载源地图中可见的子关卡，保留各层相对位置。"))
         ];
         Body->AddSlot().FillHeight(1)[Browser.CreateAssetPicker(Config)];
     }
@@ -245,7 +296,7 @@ FSceneChoice ShowSceneDialog(UWorld* World, int32 Slot, const TSharedPtr<SWidget
     Body->AddSlot().AutoHeight().Padding(0, 8, 0, 12)
     [
         SNew(STextBlock).AutoWrapText(true)
-        .Text(bAdd ? LOCTEXT("Note", "只登记场景入口，不复制或改名地图文件。切换会卸载当前布景。保存主关卡后保留入口。")
+        .Text(bAdd ? LOCTEXT("Note", "加载后自动启用低负载软件 Lumen 预演，原地图保持不变。切换会卸载当前布景。保存主关卡后保留入口。")
                     : LOCTEXT("RenameNote", "名称保存在主关卡中，原关卡文件名保持不变。"))
     ];
     auto Submit = [Host, Slot, Input, Package, Choice, WeakWindow](bool bSwitch)
