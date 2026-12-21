@@ -33,6 +33,16 @@ inline bool IsMapAvailable(FName Package)
     return Magic == PACKAGE_FILE_TAG;
 }
 
+// Only streams created for a visible descendant carry an owner. The editor-only
+// keyword lives on the host's streaming entry and disappears with that entry.
+inline FString NestedKeyword(int32 Slot)
+{
+    return FString::Printf(TEXT("VPForeground.Nested.%d"), Slot);
+}
+
+int32 NestedOwner(const ULevelStreaming* Stream);
+TArray<ULevelStreaming*> NestedStreams(UWorld* World, int32 Slot);
+
 // Keep the editor's placement with the binding on the persistent map, never in an
 // art package. An unloaded slot has no ULevelStreaming object and no hard references.
 struct FScenePlacement
@@ -43,6 +53,7 @@ struct FScenePlacement
     FName Folder;
     int32 Slot = 0;
     bool bWasVisible = false;
+    bool bNested = false;
 
     FString Prefix() const
     {
@@ -96,6 +107,7 @@ struct FScenePlacement
         Params.LevelStreamingCreatedCallback = [this](ULevelStreaming* Stream)
         {
             Stream->LevelColor = Color;
+            if (bNested) Stream->Keywords.Add(NestedKeyword(Slot));
             if (!Folder.IsNone())
             {
                 Stream->SetFolderPath(Folder);
@@ -138,131 +150,16 @@ inline FString SlotLabel(int32 Slot, FName Package)
     return Package.IsNone() ? FString::Printf(TEXT("场景 %d"), Slot) : Name;
 }
 
-// A plan is fully validated before changing any selection, tags or streaming entries.
-// Only keep value copies across the editor's GC boundary.
+// Plans hold value copies only. RemoveLevelsFromWorld may collect the previous world assets.
 struct FSceneSwitch
 {
     TArray<FScenePlacement> Outgoing;
     TOptional<FScenePlacement> Incoming;
     TSet<FName> Seen;
+    bool bKeepRoot = false;
+    int32 NestedCount = 0;
 
-    FString Prepare(UWorld* World, int32 Slot, FName Package, ULevelStreaming* Host, bool bTarget)
-    {
-        FScenePlacement Item;
-        Item.Slot = Slot;
-        Item.Package = Package;
-        const FString ShortName = FPackageName::GetShortName(Package);
-        if (Seen.Contains(Package) || Package == World->GetOutermost()->GetFName()
-            || ShortName == TEXT("YY_LED_Rig") || ShortName == TEXT("YY_LED_Content"))
-        {
-            return FString::Printf(TEXT("场景绑定重复或指向常驻层，已取消切换。%s"), *ShortName);
-        }
-        Seen.Add(Package);
-        if (Host)
-        {
-            ULevel* Level = Host->GetLoadedLevel();
-            if (!Level || Host->GetClass() != ULevelStreamingAlwaysLoaded::StaticClass()
-                || Level->IsPersistentLevel() || Level->GetOutermost()->GetFName() != Package
-                || Level->GetWorld() != World || Host->HasAnyFlags(RF_Transient))
-            {
-                return FString::Printf(TEXT("请检查 %s 是否是已就绪的常驻美术子关卡。"), *ShortName);
-            }
-            if (bTarget)
-            {
-                return {};
-            }
-            if (FLevelUtils::IsLevelLocked(Level) || HasUnsavedSceneWork(Level))
-            {
-                return FString::Printf(TEXT("%s 已锁定或有未保存修改。请先解锁或保存，再切换。"), *ShortName);
-            }
-            if (!Host->EditorStreamingVolumes.IsEmpty() || !Host->Keywords.IsEmpty()
-                || Host->GetPriority() != 0 || !Host->LODPackageNames.IsEmpty()
-                || Host->bIsStatic || Host->bClientOnlyVisible || Host->bShouldBlockOnLoad
-                || Host->bShouldBlockOnUnload || !IsMapAvailable(Package))
-            {
-                return FString::Printf(TEXT("%s 有额外流送设置或缺少磁盘文件，已保留当前场景。"), *ShortName);
-            }
-            Item.Transform = Host->LevelTransform;
-            Item.Color = Host->LevelColor;
-            Item.Folder = Host->GetFolderPath();
-            Item.bWasVisible = Level->bIsVisible;
-            if (!Item.Transform.IsValid() || Item.Encode().Len() >= NAME_SIZE)
-            {
-                return FString::Printf(TEXT("无法保存 %s 的位置，已取消切换。"), *ShortName);
-            }
-            Outgoing.Add(Item);
-        }
-        else if (bTarget)
-        {
-            if (!IsMapAvailable(Package))
-            {
-                return FString::Printf(TEXT("无法读取场景 %s，请先检查地图路径和 Git LFS 下载。"), *Package.ToString());
-            }
-            if (!Item.Read(*World->GetWorldSettings()))
-            {
-                return FString::Printf(TEXT("缺少 %s 的位置记录。请在 Levels 中添加并确认位置后再切换。"), *ShortName);
-            }
-            Incoming = Item;
-        }
-        return {};
-    }
-
-    FString Execute(UWorld* World)
-    {
-        if (Outgoing.IsEmpty() && !Incoming.IsSet())
-        {
-            return {};
-        }
-        if (FLevelUtils::IsLevelLocked(World->PersistentLevel))
-        {
-            return TEXT("请先解锁主关卡，再切换布景。");
-        }
-        TWeakObjectPtr<ULevel> Previous = World->GetCurrentLevel();
-        if (!Outgoing.IsEmpty())
-        {
-            TArray<ULevel*> Levels;
-            for (const FScenePlacement& Item : Outgoing)
-            {
-                auto* Host = FLevelUtils::FindStreamingLevel(World, Item.Package);
-                if (!Host || !Host->GetLoadedLevel())
-                {
-                    return TEXT("场景状态发生变化，请稍后重试。");
-                }
-                Levels.Add(Host->GetLoadedLevel());
-            }
-            // RemoveLevelsFromWorld may clear undo references. Never wrap this in a transaction.
-            GEditor->SelectNone(true, true, false);
-            if (!UEditorLevelUtils::RemoveLevelsFromWorld(MoveTemp(Levels), true, false))
-            {
-                return TEXT("卸载被编辑器阻止，已取消切换。");
-            }
-            for (const FScenePlacement& Item : Outgoing)
-            {
-                Item.Write(*World->GetWorldSettings());
-            }
-        }
-        FString Error;
-        if (Incoming.IsSet() && !Incoming->Load(World))
-        {
-            bool bRestored = true;
-            for (const FScenePlacement& Item : Outgoing)
-            {
-                if (auto* Old = Item.Load(World))
-                {
-                    UEditorLevelUtils::SetLevelVisibility(Old->GetLoadedLevel(), Item.bWasVisible, false,
-                        ELevelVisibilityDirtyMode::DontModify);
-                }
-                else
-                {
-                    bRestored = false;
-                }
-            }
-            Error = bRestored ? TEXT("加载失败，已恢复原有场景。") : TEXT("场景加载失败，部分布景未能恢复，请检查输出日志。");
-        }
-        ULevel* Current = Previous.Get();
-        UEditorLevelUtils::MakeLevelCurrent(Current && Current->GetWorld() == World ? Current : World->PersistentLevel.Get(), true);
-        World->MarkPackageDirty();
-        return Error;
-    }
+    FString Prepare(UWorld* World, int32 Slot, FName Package, ULevelStreaming* Host, bool bTarget);
+    FString Execute(UWorld* World);
 };
 }

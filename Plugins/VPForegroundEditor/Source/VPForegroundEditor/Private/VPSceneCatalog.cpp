@@ -184,6 +184,8 @@ FString SaveSceneEntry(UWorld* World, int32 Slot, FName Package, FString Label, 
         if (Previous) Placement.Read(*World->GetWorldSettings());
         if (ULevelStreaming* Stream = FLevelUtils::FindStreamingLevel(World, Package))
         {
+            if (NestedOwner(Stream))
+                return TEXT("这个子关卡已经随布景加载，不能重复登记。");
             FSceneSwitch Plan;
             const FString Problem = Plan.Prepare(World, Slot, Package, Stream, false);
             if (!Problem.IsEmpty()) return Problem;
@@ -230,6 +232,8 @@ FSceneChoice ShowSceneDialog(UWorld* World, int32 Slot, const TSharedPtr<SWidget
     {
         TSet<FName> Bound;
         for (int32 Id : SceneSlots(World)) Bound.Add(BoundPackage(World, Id));
+        for (ULevelStreaming* Stream : World->GetStreamingLevels())
+            if (NestedOwner(Stream)) Bound.Add(Stream->GetWorldAssetPackageFName());
         FAssetPickerConfig Config;
         Config.Filter.ClassPaths.Add(UWorld::StaticClass()->GetClassPathName());
         // SAssetPicker interprets PackagePaths as virtual content sources.
@@ -264,7 +268,7 @@ FSceneChoice ShowSceneDialog(UWorld* World, int32 Slot, const TSharedPtr<SWidget
         Body->AddSlot().AutoHeight().Padding(0, 0, 0, 8)
         [
             SNew(STextBlock).AutoWrapText(true)
-            .Text(LOCTEXT("PickerHint", "选择可用的普通关卡。已绑定布景、主关卡、LED 常驻层和世界分区地图已隐藏。"))
+            .Text(LOCTEXT("PickerHint", "请选择普通关卡。切换时会一并加载源地图中可见的子关卡，保留各层相对位置。"))
         ];
         Body->AddSlot().FillHeight(1)[Browser.CreateAssetPicker(Config)];
     }
