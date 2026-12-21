@@ -184,6 +184,11 @@
 			"Enabled": true
 		},
 		{
+			"Name": "VPShotCapture",
+			"Enabled": true,
+			"PlatformAllowList": [ "Win64" ]
+		},
+		{
 			"Name": "DisplayClusterLaunch",
 			"Enabled": true,
 			"SupportedTargetPlatforms": [

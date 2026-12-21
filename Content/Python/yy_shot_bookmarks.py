@@ -12,7 +12,7 @@ import tempfile
 import unreal
 
 import yy_lab_blocking
-from yy_shot_excel import write_xlsx
+from yy_shot_excel import read_xlsx, write_xlsx
 
 
 DIRECTORY = Path(unreal.Paths.convert_relative_path_to_full(
@@ -152,17 +152,20 @@ def _unchanged(item):
 
 
 def save(scene, shot, previous=None):
-    item = capture(scene, shot)
+    return _write(capture(scene, shot), previous)
+
+
+def _write(item, previous=None, payload=None):
     if previous and item.path != previous.path:
         raise ValueError("更新时请保持原场镜号。")
     DIRECTORY.mkdir(parents=True, exist_ok=True)
-    data = {"version": 1, "origin": ORIGIN, "parent": PARENT, "bookmark": asdict(item)}
-    temp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=DIRECTORY,
-                                       delete=False, suffix=".tmp", newline="\n")
+    if payload is None:
+        data = {"version": 1, "origin": ORIGIN, "parent": PARENT, "bookmark": asdict(item)}
+        payload = (json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8")
+    temp = tempfile.NamedTemporaryFile(dir=DIRECTORY, delete=False, suffix=".tmp")
     try:
         with temp:
-            json.dump(data, temp, ensure_ascii=False, indent=2, allow_nan=False)
-            temp.write("\n")
+            temp.write(payload)
         if previous:
             _unchanged(previous)
             os.replace(temp.name, item.path)
@@ -219,3 +222,103 @@ def export(path):
         raise ValueError("请先保存至少一个弧屏书签。")
     write_xlsx(path, [(s.label, s.clipboard()) for s in items])
     return len(items)
+
+
+def _triple(text, axes):
+    # Parse by axis name. The clipboard writes Pitch/Yaw/Roll, the file stores Roll/Pitch/Yaw.
+    text = text.strip()
+    if not (text.startswith("(") and text.endswith(")")):
+        raise ValueError("Transform 的坐标格式有误。")
+    values = {}
+    for part in text[1:-1].split(","):
+        key, _, value = part.partition("=")
+        key, value = key.strip(), value.strip()
+        if key not in axes or key in values or not re.fullmatch(
+                r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", value):
+            raise ValueError(f"请检查 Transform 中的 {'、'.join(axes)}。")
+        values[key] = float(value)
+    if len(values) != 3:
+        raise ValueError(f"Transform 需要完整的 {'、'.join(axes)}。")
+    return tuple(values[k] for k in axes)
+
+
+def _from_cells(label, text):
+    # Prefer the exporter's exact delimiter so e.g. a slash in a scene title survives.
+    parts = label.strip().removeprefix("场").split("  /  镜 ")
+    if len(parts) == 1:
+        parts = re.split(r"/\s*镜", parts[0])
+    if not label.strip().startswith("场") or len(parts) != 2:
+        raise ValueError("场镜号应采用「场 01  /  镜 003A」格式。")
+    try:
+        props = json.loads(text)["Tagged"]
+    except (ValueError, KeyError, TypeError, RecursionError):
+        raise ValueError("无法解析 Transform，请保留导出的 B 列完整内容。") from None
+    if not (isinstance(props, list) and len(props) == 4 and all(
+            isinstance(pair, list) and len(pair) == 2 and all(isinstance(v, str) for v in pair)
+            for pair in props)):
+        raise ValueError("Transform 的 Tagged 属性格式不正确。")
+    fields = dict(props)
+    if fields.keys() != {"RelativeLocation", "RelativeRotation", "RelativeScale3D", "Mobility"}:
+        raise ValueError("Transform 需要相对位置、旋转、缩放和 Mobility 四项。")
+    xyz = ("X", "Y", "Z")
+    return Bookmark(*parts, _triple(fields["RelativeLocation"], xyz),
+                    _triple(fields["RelativeRotation"], ("Roll", "Pitch", "Yaw")),
+                    _triple(fields["RelativeScale3D"], xyz), fields["Mobility"])
+
+
+@dataclass
+class ImportPlan:
+    additions: list
+    updates: list  # (incoming, previous) pairs, retained for the overwrite check
+    unchanged: int
+
+
+def prepare_import(path):
+    """Validate the whole sheet before offering any writes to the operator."""
+    plan = ImportPlan([], [], 0)
+    seen = {}
+    for row, label, text in read_xlsx(path):
+        try:
+            item = _from_cells(label, text)
+            if item.path in seen:
+                raise ValueError(f"{item.label} 与第 {seen[item.path]} 行重复。")
+            seen[item.path] = row
+            if not item.path.exists():
+                plan.additions.append(item)
+                continue
+            previous = _read(item.path)
+            # Compare at the nine-decimal export precision. Preserve the original full precision.
+            if previous.clipboard() == item.clipboard():
+                plan.unchanged += 1
+            else:
+                plan.updates.append((item, previous))
+        except (ValueError, OSError, TypeError, KeyError, OverflowError) as exc:
+            raise ValueError(f"第 {row} 行导入失败。{exc}") from exc
+    return plan
+
+
+def commit_import(plan, overwrite=False):
+    """Merge by scene/shot, leaving all other files and the live screen alone."""
+    changes = [(item, None) for item in plan.additions]
+    if overwrite:
+        changes.extend(plan.updates)
+    written = []
+    try:
+        for item, previous in changes:
+            backup = previous.path.read_bytes() if previous else None
+            _write(item, previous)
+            written.append((item, previous, backup))
+    except Exception as exc:
+        failed = []
+        for saved, previous, backup in reversed(written):
+            try:
+                if previous:
+                    _write(previous, saved, backup)
+                else:
+                    remove(saved)
+            except Exception:
+                failed.append(saved.label)
+        if failed:
+            raise RuntimeError(f"导入失败。{exc} 请检查未能还原的书签 {', '.join(failed)}。") from exc
+        raise RuntimeError(f"{item.label} 导入失败，本次更改已撤销。{exc}") from exc
+    return len(changes)

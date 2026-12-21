@@ -62,7 +62,7 @@ def _pose_line(item):
             f"      缩放   {triplet(item.scale)}")
 
 
-def _choose_file():
+def _choose_file(open_existing=False):
     # Only invoked by the operator, never from startup, a tick or a commandlet.
     import tkinter
     from tkinter import filedialog
@@ -71,9 +71,11 @@ def _choose_file():
     root.withdraw()
     try:
         root.attributes("-topmost", True)
+        options = dict(parent=root, defaultextension=".xlsx", filetypes=[("Excel 工作簿", "*.xlsx")])
+        if open_existing:
+            return filedialog.askopenfilename(title="导入弧屏书签", **options)
         return filedialog.asksaveasfilename(
-            parent=root, title="导出弧屏书签", initialfile="弧屏书签.xlsx",
-            defaultextension=".xlsx", filetypes=[("Excel 工作簿", "*.xlsx")])
+            title="导出弧屏书签", initialfile="弧屏书签.xlsx", **options)
     finally:
         root.destroy()
 
@@ -108,8 +110,14 @@ class ShotPanel:
         self.path = _field(bar, "文件夹或 .xlsx 路径，留空时选择位置", 342)
         self.button(bar, "导出 Excel", self.export, "导出全部书签的场镜号及可粘贴的 Transform", (0.36, 0.84, 0.64))
         self.button(bar, "另存为…", lambda: self.export(True), "选择文件夹和 Excel 文件名")
+        self.button(bar, "导入 Excel…", self.import_excel, "从 .xlsx 合并场镜书签，导入后点击「切换」应用", _ACCENT)
         _text(body, " ", 6)
         self.status = _text(body, "", 11, _MUTED, 8).get_path_name()
+        choices = _actions(body)
+        self.choices = choices.get_path_name()
+        self.button(choices, "导入并覆盖同名", self.overwrite, "新增书签，并用表格中的变换更新有差异的同名书签", (1, .68, .33))
+        self.button(choices, "仅导入新增", self.add_only, "跳过全部同名书签，保留本地版本")
+        self.button(choices, "取消导入", self.cancel_import, "放弃本次导入，保留全部现有书签")
         self.heading = _text(body, "", 13, bottom=7).get_path_name()
         self.static = dict(self.actions)
         rows = unreal.new_object(unreal.VerticalBox, outer=body)
@@ -140,6 +148,9 @@ class ShotPanel:
 
     def run(self, callback):
         try:
+            if self.import_plan and callback not in (self.overwrite, self.add_only, self.cancel_import):
+                self.clear_import()
+                self.message("")
             if _in_play():
                 raise ValueError("请先退出播放。")
             notice = callback()
@@ -149,6 +160,7 @@ class ShotPanel:
                 self.message(notice)
         except Exception as exc:
             self.pending = None
+            self.clear_import()
             self.message(str(exc), True)
 
     def update(self):
@@ -166,13 +178,14 @@ class ShotPanel:
 
     def reload(self):
         self.pending = None
+        self.clear_import()
         self.items, errors = shots.read_all()
         _get(self.heading).set_text(f"场镜列表    {len(self.items)}")
         rows = _get(self.rows)
         rows.clear_children()
         self.actions = dict(self.static)
         if not self.items:
-            _text(rows, "还没有书签。调整实验室弧屏，填写场号和镜号后保存。", 11, _MUTED, 14)
+            _text(rows, "还没有书签。可导入 Excel，或调整弧屏后填写场号和镜号保存。", 11, _MUTED, 14)
         for item in self.items:
             box = unreal.new_object(unreal.Border, outer=rows)
             box.set_brush_color(unreal.LinearColor(0.035, 0.050, 0.068, 1))
@@ -220,6 +233,50 @@ class ShotPanel:
             shots.save(item.scene, item.shot, previous=item)
         self.reload()
         return f"已{action}  {item.label}"
+
+    def clear_import(self):
+        self.import_plan = None
+        _get(self.choices).set_visibility(unreal.SlateVisibility.COLLAPSED)
+
+    def import_excel(self):
+        self.pending = None
+        path = _choose_file(open_existing=True)
+        if not path:
+            return "已取消导入。"
+        plan = shots.prepare_import(path)
+        self.import_plan = plan
+        if not plan.updates:
+            return self.add_only()
+        labels = "、".join(item.label for item, _ in plan.updates[:4])
+        if len(plan.updates) > 4:
+            labels += "…"
+        self.message(f"{Path(path).name}   ·   新增 {len(plan.additions)} 条，"
+                     f"相同 {plan.unchanged} 条，{len(plan.updates)} 条同名书签有差异。"
+                     f"\n{labels}\n请选择如何处理。尚未写入任何书签。", True)
+        _get(self.choices).set_visibility(unreal.SlateVisibility.VISIBLE)
+
+    def cancel_import(self):
+        self.clear_import()
+        return "已取消导入。"
+
+    def overwrite(self):
+        return self.finish_import(True)
+
+    def add_only(self):
+        return self.finish_import(False)
+
+    def finish_import(self, overwrite):
+        plan = self.import_plan
+        if not plan:
+            return
+        try:
+            count = shots.commit_import(plan, overwrite)
+        finally:
+            self.reload()
+        added = len(plan.additions)
+        skipped = len(plan.updates) if not overwrite else 0
+        return (f"新增 {added} 条，更新 {count - added} 条，相同 {plan.unchanged} 条，跳过 {skipped} 条。"
+                "点击对应行的「切换」应用到弧屏。")
 
     def export(self, choose=False):
         if choose:
@@ -292,7 +349,7 @@ def register_menu():
     menus.remove_entry(MENU, "VPRehearsal", ENTRY)
     entry = unreal.ToolMenuEntry(name=ENTRY, type=unreal.MultiBlockType.MENU_ENTRY)
     entry.set_label(TITLE)
-    entry.set_tool_tip("按场号和镜号保存实验室弧屏变换，切换书签或导出 Excel")
+    entry.set_tool_tip("按场号和镜号保存及切换实验室弧屏变换，导入或导出 Excel")
     entry.set_string_command(unreal.ToolMenuStringCommandType.PYTHON, "",
                              "import yy_shot_panel; yy_shot_panel.open_panel()")
     menu.add_menu_entry("VPRehearsal", entry)

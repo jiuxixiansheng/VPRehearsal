@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "origin": "YY_LED_ContentRenderOrigin",
+  "parent": "VP_ContentRoot",
+  "bookmark": {
+    "scene": "3",
+    "shot": "A",
+    "location": [
+      3440.118441439,
+      -8869.0,
+      2650.0
+    ],
+    "rotation": [
+      0.0,
+      0.0,
+      620.0
+    ],
+    "scale": [
+      1.0,
+      1.0,
+      1.0
+    ],
+    "mobility": "Movable"
+  }
+}

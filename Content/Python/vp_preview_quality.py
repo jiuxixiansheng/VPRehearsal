@@ -1,9 +1,12 @@
 """Editor controls for the rehearsal stage and its VR Preview."""
 
+import os
+from pathlib import Path
 import time
 from dataclasses import dataclass
 
 import unreal
+import vp_shot_capture as shots
 
 
 WIDGET = "/Game/Developers/SZA/VPStage/Tools/EUW_YY_PreviewQuality"
@@ -195,6 +198,119 @@ class PreviewPanel:
         self.status.set_auto_wrap_text(True)
         self._add(self.status, 8)
         self.refresh()
+        self._capture_section()
+
+    def _capture_section(self):
+        self.saved_dir = Path(unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_saved_dir()))
+        self._add(self._text("机位导出", size=17), 6)
+        hint = self._text("VR 中按一次左手扳机，同时保存摄影机画面和俯视图两张 PNG。已有机位自动跳过。", size=11)
+        hint.set_auto_wrap_text(True)
+        self._add(hint, 10)
+
+        self._add(self._text("输出目录  ·  留空使用项目 Saved/VPShots"), 4)
+        path_row = self._row()
+        self.output_dir = self._field("Saved/VPShots")
+        path_row.add_child(self.output_dir).set_size(unreal.SlateChildSize())
+        self._button(path_row, "浏览…", self._browse_output)
+
+        ids = self._row()
+        self.scene = self._field("01")
+        self.shot = self._field("001")
+        self.first_take = self._spin_box(1, shots.MAX_TAKE)
+        for label, field in (("场号", self.scene), ("镜号", self.shot), ("起始机位", self.first_take)):
+            column = unreal.new_object(unreal.VerticalBox, outer=ids)
+            slot = ids.add_child(column)
+            slot.set_size(unreal.SlateChildSize())
+            slot.set_padding(unreal.Margin(0, 0, 6, 0))
+            column.add_child(self._text(label, size=11)).set_padding(unreal.Margin(0, 0, 0, 4))
+            column.add_child(field)
+
+        options = self._row()
+        self.focal = unreal.new_object(unreal.CheckBox, outer=options)
+        self.focal.add_child(self._text("  图片显示焦距", size=11))
+        options.add_child(self.focal).set_padding(unreal.Margin(0, 0, 14, 0))
+        self._button(options, "读取弧屏书签", self._read_shot)
+        actions = self._row()
+        self._button(actions, "保存导出设置", self._save_capture)
+        self._button(actions, "打开输出文件夹", self._open_output)
+        self.capture_status = self._text("导出设置只保存在本机，修改后请点击「保存导出设置」。", size=10)
+        self.capture_status.set_auto_wrap_text(True)
+        self._add(self.capture_status, 8)
+        try:
+            settings = shots.CaptureSettings.load(self.saved_dir)
+        except Exception as error:
+            settings = shots.CaptureSettings()
+            self.capture_status.set_text(f"读取导出设置失败，请核对后重新保存。{error}")
+        self.output_dir.set_text(settings.output_dir)
+        self.scene.set_text(settings.scene)
+        self.shot.set_text(settings.shot)
+        self.first_take.set_value(settings.first_take)
+        self.focal.set_is_checked(settings.show_focal_length)
+
+    def _field(self, hint):
+        field = unreal.new_object(unreal.EditableTextBox, outer=self.body)
+        style = field.get_editor_property("widget_style")
+        style.text_style.font.size = 12
+        style.padding = unreal.Margin(7, 5, 7, 5)
+        field.set_editor_property("widget_style", style)
+        field.set_hint_text(hint)
+        return field
+
+    def _capture_settings(self):
+        return shots.CaptureSettings(
+            str(self.output_dir.get_text()).strip().strip('"'),
+            str(self.scene.get_text()), str(self.shot.get_text()),
+            round(self.first_take.get_value()), self.focal.is_checked(),
+        )
+
+    def _save_capture(self):
+        try:
+            settings = self._capture_settings()
+            settings.save(self.saved_dir)
+            self.capture_status.set_text(f"导出设置已保存。图片目录  {settings.shot_dir(self.saved_dir)}")
+        except Exception as error:
+            self.capture_status.set_text(f"导出设置未保存。{error}")
+
+    def _open_output(self):
+        try:
+            settings = self._capture_settings()
+            directory = settings.shot_dir(self.saved_dir)
+            if not directory.is_dir():
+                directory = shots.output_root(settings.output_dir, self.saved_dir)
+                directory.mkdir(parents=True, exist_ok=True)
+            os.startfile(str(directory))
+        except Exception as error:
+            self.capture_status.set_text(f"无法打开输出目录。{error}")
+
+    def _browse_output(self):
+        try:
+            try:
+                initial = shots.output_root(str(self.output_dir.get_text()), self.saved_dir)
+            except ValueError:
+                initial = self.saved_dir
+            selected = shots.choose_directory(initial if initial.is_dir() else self.saved_dir)
+            if selected:
+                self.output_dir.set_text(selected)
+                self.capture_status.set_text("已选择输出目录，点击「保存导出设置」后生效。")
+        except Exception as error:
+            self.capture_status.set_text(f"可手动填写输出目录。{error}")
+
+    def _read_shot(self):
+        try:
+            import yy_shot_bookmarks as bookmarks
+
+            pose = bookmarks.capture("-", "-").transform()
+            items, _ = bookmarks.read_all()
+            matching = [s for s in items if s.transform().is_near_equal(pose, .001, 1e-6, 1e-6)]
+            if len(matching) != 1:
+                self.capture_status.set_text(f"当前弧屏位置匹配 {len(matching)} 条书签，请手动填写场号和镜号。")
+                return
+            item = matching[0]
+            self.scene.set_text(item.scene)
+            self.shot.set_text(item.shot)
+            self.capture_status.set_text(f"已填入 {item.label}，点击「保存导出设置」后生效。")
+        except Exception as error:
+            self.capture_status.set_text(str(error))
 
     def _text(self, value, size=12):
         text = unreal.new_object(unreal.TextBlock, outer=self.body)
@@ -365,7 +481,7 @@ def register_menu():
     menus.remove_entry(TOOLS_MENU, "VPRehearsal", MENU_NAME)
     entry = unreal.ToolMenuEntry(name=MENU_NAME, type=unreal.MultiBlockType.MENU_ENTRY)
     entry.set_label("虚拍预览清晰度")
-    entry.set_tool_tip("设置右手 A 键循环焦距，调整 VR、弧屏与手持监视器的预览清晰度")
+    entry.set_tool_tip("设置焦距预设、预览清晰度和左手扳机的机位图片导出目录")
     entry.set_string_command(
         unreal.ToolMenuStringCommandType.PYTHON,
         "",
