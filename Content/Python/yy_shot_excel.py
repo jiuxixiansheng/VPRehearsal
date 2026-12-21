@@ -7,7 +7,9 @@ from pathlib import Path
 import re
 from tempfile import NamedTemporaryFile
 from unicodedata import east_asian_width
-from zipfile import ZIP_DEFLATED, ZipFile
+from xml.etree import ElementTree as ET
+from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
+import zlib
 
 
 _MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
@@ -124,3 +126,101 @@ def write_xlsx(path, rows):
         os.replace(temp.name, path)
     finally:
         Path(temp.name).unlink(missing_ok=True)
+
+
+def _xml(book, name):
+    # Read only the required ZIP members, never unpack files or follow external links.
+    if book.getinfo(name).file_size > 8 * 1024 * 1024:
+        raise ValueError(f"Excel 中的 {name} 超过 8 MB，请缩小工作表后再导入。")
+    data = book.read(name)
+    if b"<!DOCTYPE" in data.replace(b"\0", b""):
+        raise ValueError("不支持含有 DTD 声明的 Excel 文件。")
+    return ET.fromstring(data)
+
+
+def _worksheet(book):
+    sheets = _xml(book, "xl/workbook.xml").findall(f"{{{_MAIN}}}sheets/{{{_MAIN}}}sheet")
+    if not sheets:
+        raise ValueError("Excel 中没有工作表。")
+    sheet = next((s for s in sheets if s.get("name") == "弧屏书签"), sheets[0])
+    sheet_id = sheet.attrib[f"{{{_REL}}}id"]
+    for rel in _xml(book, "xl/_rels/workbook.xml.rels"):
+        if rel.get("Id") == sheet_id and rel.get("Type") == f"{_REL}/worksheet":
+            target = rel.get("Target", "").removeprefix("/xl/")
+            if rel.get("TargetMode", "Internal") == "Internal" and re.fullmatch(
+                    r"worksheets/[^/\\]+\.xml", target):
+                return _xml(book, "xl/" + target)
+    raise ValueError("找不到弧屏书签对应的工作表，请使用工具导出的 .xlsx 文件。")
+
+
+def _string(node):
+    # Include rich-text runs, excluding phonetic annotations. Decode escapes once,
+    # so a literal _x005F_x1234_ in the XML becomes the original text _x1234_.
+    text = "".join(t.text or "" for t in node.findall(f"{{{_MAIN}}}t")
+                   + node.findall(f"{{{_MAIN}}}r/{{{_MAIN}}}t"))
+    return re.sub(r"_x([0-9a-fA-F]{4})_", lambda m: chr(int(m[1], 16)), text).strip()
+
+
+def _cell_text(cell, shared, ref):
+    if cell.find(f"{{{_MAIN}}}f") is not None:
+        raise ValueError(f"{ref} 含有公式，请粘贴为纯文本后再导入。")
+    kind = cell.get("t")
+    if kind == "inlineStr":
+        inline = cell.find(f"{{{_MAIN}}}is")
+        return _string(inline) if inline is not None else ""
+    value = cell.findtext(f"{{{_MAIN}}}v", "")
+    if kind == "s":
+        if not re.fullmatch(r"[0-9]{1,8}", value) or int(value) >= len(shared):
+            raise ValueError(f"{ref} 的共享文本索引无效。")
+        return shared[int(value)]
+    if value and kind != "str":
+        raise ValueError(f"{ref} 应为文本，请使用工具导出的场镜号和 Transform 格式。")
+    return value.strip()
+
+
+def read_xlsx(path):
+    """Return (worksheet row number, shot label, UE Transform text) triples."""
+    path = Path(path)
+    if path.suffix.lower() != ".xlsx":
+        raise ValueError("请选择 .xlsx 文件。")
+    if path.stat().st_size > 16 * 1024 * 1024:
+        raise ValueError("书签文件超过 16 MB，请缩小工作簿后再导入。")
+    try:
+        with ZipFile(path) as book:
+            sheet = _worksheet(book)
+            shared = []
+            if "xl/sharedStrings.xml" in book.namelist():
+                shared = [_string(s) for s in _xml(book, "xl/sharedStrings.xml").findall(f"{{{_MAIN}}}si")]
+    except (BadZipFile, zlib.error, ET.ParseError, RuntimeError, LookupError) as exc:
+        raise ValueError("无法读取 Excel，请检查文件是否损坏、加密或格式有误。") from exc
+
+    rows = []
+    header = False
+    number = 0
+    for row in sheet.findall(f"{{{_MAIN}}}sheetData/{{{_MAIN}}}row"):
+        index = row.get("r", str(number + 1))
+        if not re.fullmatch(r"[0-9]{1,7}", index) or not number < int(index) <= 1048576:
+            raise ValueError(f"Excel 第 {number} 行之后的行号无效或重复。")
+        number = int(index)
+        cells = {}
+        for pos, cell in enumerate(row.findall(f"{{{_MAIN}}}c")):
+            ref = cell.get("r", "AB"[pos:pos + 1] + index)
+            if not re.fullmatch(r"[AB][0-9]+", ref):
+                continue
+            if ref[1:] != index or ref[0] in cells:
+                raise ValueError(f"第 {number} 行的单元格地址 {ref} 错误或重复。")
+            cells[ref[0]] = _cell_text(cell, shared, ref)
+        label, transform = cells.get("A", ""), cells.get("B", "")
+        if not label and not transform:
+            continue
+        if not header:
+            if label != "场镜号" or transform.casefold() != "transform":
+                raise ValueError(f"第 {number} 行表头不匹配，A 列应为「场镜号」，B 列应为「Transform」。")
+            header = True
+        elif not label or not transform:
+            raise ValueError(f"第 {number} 行缺少{'场镜号' if not label else 'Transform'}。")
+        else:
+            rows.append((number, label, transform))
+    if not rows:
+        raise ValueError("表格中没有可导入的弧屏书签。")
+    return rows
