@@ -1,7 +1,7 @@
 {
   "FileVersion": 3,
-  "Version": 12,
-  "VersionName": "3.8.0",
+  "Version": 14,
+  "VersionName": "3.9.0",
   "FriendlyName": "VP Foreground Editor",
   "Description": "Manage VP sets, foreground copies and virtual-stage floor navigation in the editor.",
   "Category": "Virtual Production",

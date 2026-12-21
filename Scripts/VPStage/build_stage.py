@@ -290,6 +290,8 @@ def run_phase(phase,start=0,count=1000):
             for p,v in [('override_auto_exposure_method',True),('auto_exposure_method',unreal.AutoExposureMethod.AEM_HISTOGRAM),('override_auto_exposure_min_brightness',True),('auto_exposure_min_brightness',7.5),('override_auto_exposure_max_brightness',True),('auto_exposure_max_brightness',7.5),('override_auto_exposure_bias',True),('auto_exposure_bias',0.0)]:
                 settings.set_editor_property(p,v)
             actor.set_editor_property('settings',settings)
+        if kind in ('box','text','light'):
+            comp.set_lighting_channels(False,False,True)
         if phase=='measurements':
             actor.set_editor_property('is_editor_only_actor',True)
             actor.set_actor_hidden_in_game(True)
