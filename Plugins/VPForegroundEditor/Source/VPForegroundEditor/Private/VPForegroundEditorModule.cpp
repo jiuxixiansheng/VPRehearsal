@@ -37,6 +37,7 @@
 #include "VPSceneSwitch.h"
 #include "VPSceneBudget.h"
 #include "VPSceneCatalog.h"
+#include "VPSequenceOrigins.h"
 #include "VPPlaneNavigation.h"
 #include "Widgets/Layout/SScrollBox.h"
 #include "Widgets/Layout/SWrapBox.h"
@@ -120,10 +121,22 @@ bool IsForegroundLight(const AActor* Actor)
     return TInlineComponentArray<UMeshComponent*>(Actor, /*bIncludeFromChildActors=*/true).IsEmpty();
 }
 
-// A lamp built into a blueprint must stay attached to its own hierarchy.
-// Disable illumination only on the studio copy, never on the remote original.
-void DisableCopyLights(AActor* Copy)
+// Run after PostEditMove, which may reconstruct a blueprint's components.
+// Only descend into component-owned children, never attached source actors.
+void ApplyStudioLighting(AActor* Copy)
 {
+    TInlineComponentArray<UMeshComponent*> Meshes(Copy, /*bIncludeFromChildActors=*/true);
+    for (UMeshComponent* Mesh : Meshes)
+    {
+        const FLightingChannels& Channels = Mesh->LightingChannels;
+        if (Channels.bChannel0 || Channels.bChannel1 || !Channels.bChannel2)
+        {
+            Mesh->Modify();
+            Mesh->SetLightingChannels(false, false, true);
+        }
+    }
+
+    // Keep built-in lamps attached but disable their illumination on the copy.
     TInlineComponentArray<ULightComponentBase*> Lights(Copy, /*bIncludeFromChildActors=*/true);
     for (ULightComponentBase* Light : Lights)
     {
@@ -508,6 +521,7 @@ public:
         {
             return;
         }
+        SequenceOrigins.Start();
         NavCommand = IConsoleManager::Get().RegisterConsoleCommand(TEXT("VP.NavCheck"),
             TEXT("Check the editor navigation sources around the YuYan moving teleport floor."),
             FConsoleCommandDelegate::CreateLambda([this]() { PlaneNavigation.Report(VPForeground::GetWorld()); }));
@@ -531,6 +545,7 @@ public:
             return;
         }
         FTSTicker::GetCoreTicker().RemoveTicker(TickHandle);
+        SequenceOrigins.Stop();
         IConsoleManager::Get().UnregisterConsoleObject(NavCommand);
         PlaneNavigation.Reset();
         FEditorDelegates::PostPIEStarted.RemoveAll(this);
@@ -554,6 +569,7 @@ private:
     IConsoleObject* SceneCommand = nullptr;
     IConsoleObject* NavCommand = nullptr;
     VPForeground::FPlaneNavigation PlaneNavigation;
+    VPForeground::FSequenceOrigins SequenceOrigins;
     VPForeground::FSceneBudget EditorBudget;
     VPForeground::FSceneBudget PreviewBudget;
     FTSTicker::FDelegateHandle TickHandle;
@@ -1238,6 +1254,7 @@ private:
                 if (LastWorld.Get() != World) ReadActiveSlot(World);
                 if (SceneRows.IsValid()) RebuildRows(VPForeground::SceneSlots(World));
                 PlaneNavigation.Update(World);
+                SequenceOrigins.UpdateEditor(World);
                 Refresh(World);
             }
         }
@@ -1309,6 +1326,7 @@ private:
                     const FTransform* Last = LastSourcePoses.Find(Prop);
                     if (ForceSlot != Slot && Last && Last->Equals(Pose, 0.00001))
                     {
+                        if (IsLinkedCopy(*Prop, Slot)) ApplyStudioLighting(Prop);
                         continue;
                     }
                 }
@@ -1325,10 +1343,9 @@ private:
                 const FTransform Target = ToStudio(Pose, FTransform::Identity,
                     Content->GetActorTransform(), Studio->GetActorTransform());
                 UpdateTransform(*Prop, Target);
-                // PostEditMove may reconstruct embedded lights on the copied blueprint.
-                if (Source && IsLinkedCopy(*Prop, Slot))
+                if (IsLinkedCopy(*Prop, Slot))
                 {
-                    DisableCopyLights(Prop);
+                    ApplyStudioLighting(Prop);
                 }
                 if (Slot == ForceSlot)
                 {
@@ -1936,6 +1953,19 @@ bool FVPForegroundLinkTest::RunTest(const FString& Parameters)
         return false;
     }
     AActor* Copy = Copies[0];
+    UStaticMeshComponent* CopyMesh = Copy->FindComponentByClass<UStaticMeshComponent>();
+    if (!TestNotNull(TEXT("Copied mesh"), CopyMesh)) return false;
+    auto UsesStudioLighting = [](const UMeshComponent* Mesh)
+    {
+        const FLightingChannels& Channels = Mesh->LightingChannels;
+        return !Channels.bChannel0 && !Channels.bChannel1 && Channels.bChannel2;
+    };
+    TestTrue(TEXT("Only the studio copy uses channel 2"), UsesStudioLighting(CopyMesh)
+        && Source->GetStaticMeshComponent()->LightingChannels.bChannel0
+        && !Source->GetStaticMeshComponent()->LightingChannels.bChannel2);
+    CopyMesh->SetLightingChannels(true, true, false);
+    Module.Tick(0.2f);
+    TestTrue(TEXT("Reapply studio channels even at the same pose"), UsesStudioLighting(CopyMesh));
     TestTrue(TEXT("Original stays in the sublevel"), IsValid(Source) && Source->GetLevel() == Level);
     TestTrue(TEXT("Original and copy are excluded from nDisplay"),
         Remote->GetConfigData()->StageSettings.HideList.AutoAddedActors.Contains(Source)
