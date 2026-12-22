@@ -9,7 +9,8 @@ public class VPForegroundEditor : ModuleRules
         {
             "Core", "CoreUObject", "Engine", "Slate", "SlateCore", "UnrealEd",
             "ToolMenus", "DisplayCluster", "DisplayClusterConfiguration", "NavigationSystem",
-            "ContentBrowser", "ContentBrowserData", "AssetRegistry", "EditorWidgets"
+            "ContentBrowser", "ContentBrowserData", "AssetRegistry", "EditorWidgets",
+            "LevelSequence", "MovieScene", "MovieSceneTracks"
         });
     }
 }

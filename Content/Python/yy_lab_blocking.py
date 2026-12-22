@@ -21,6 +21,7 @@ _paths = ()
 _cache = {}
 _handle = globals().get("_handle")
 _next_update = 0.0
+_next_lighting_check = 0.0
 _last_error = None
 _editing = False
 _screen_pose = None
@@ -148,17 +149,32 @@ def _filter_roots(*roots):
         hidden.set_editor_property("actor_layers", layers + [layer])
 
 
-def _move(source, target, lab, studio):
+def _studio_lighting(target):
+    """Only affect the paired studio actor and its own blueprint children."""
+    for actor in [target, *target.get_all_child_actors()]:
+        components = list(actor.get_components_by_class(unreal.MeshComponent))
+        components.extend(actor.get_components_by_class(unreal.LightComponent))
+        for component in components:
+            channels = component.get_editor_property("lighting_channels")
+            if channels.channel0 or channels.channel1 or not channels.channel2:
+                component.modify()
+                component.set_lighting_channels(False, False, True)
+
+
+def _move(source, target, lab, studio, *, check_lighting=True):
     pose = source.get_actor_transform()
     mapped = pose.make_relative(lab.get_actor_transform()) * studio.get_actor_transform()
     mapped.scale3d = pose.scale3d
     if target.get_actor_transform().is_near_equal(mapped, 0.001, 1e-6, 1e-6):
+        if check_lighting:
+            _studio_lighting(target)
         return False
     target.modify()
     target.root_component.modify()
     target.set_actor_transform(mapped, False, True)
     if not target.get_actor_transform().is_near_equal(mapped, 0.01, 1e-5, 1e-5):
         raise RuntimeError(f"无法更新 {target.get_actor_label()} 的位置，请检查移动性和物理模拟。")
+    _studio_lighting(target)
     return True
 
 
@@ -192,14 +208,15 @@ def _sync_navigation(world, lab, defer):
     _nav_due = None
 
 
-def sync_now(*, defer_navigation=False):
+def sync_now(*, defer_navigation=False, check_lighting=True):
     """Synchronize world transforms without holding editor objects between ticks."""
     world, lab, studio, rig = _context()
     _sync_navigation(world, lab, defer_navigation)
     moved = False
     for pair in _pairs(world, rig):
         if pair["source"] and pair["target"]:
-            moved |= _move(pair["source"], pair["target"], lab, studio)
+            moved |= _move(pair["source"], pair["target"], lab, studio,
+                           check_lighting=check_lighting)
     if moved and not _COMMANDLET:
         unreal.get_editor_subsystem(unreal.LevelEditorSubsystem).editor_invalidate_viewports()
     return moved
@@ -380,7 +397,7 @@ def refresh():
 
 
 def _tick(_delta):
-    global _next_update, _last_error, _paths, _screen_pose, _nav_due
+    global _next_update, _next_lighting_check, _last_error, _paths, _screen_pose, _nav_due
     now = time.monotonic()
     if _editing or _COMMANDLET or now < _next_update:
         return
@@ -394,7 +411,11 @@ def _tick(_delta):
             _screen_pose = _nav_due = None
             _cache.clear()
             return
-        sync_now(defer_navigation=True)
+        # Construction scripts can rebuild clothing even on a stationary actor.
+        check_lighting = now >= _next_lighting_check
+        sync_now(defer_navigation=True, check_lighting=check_lighting)
+        if check_lighting:
+            _next_lighting_check = now + 1.0
         _last_error = None
         _next_update = now + 1 / 30
     except Exception as exc:
