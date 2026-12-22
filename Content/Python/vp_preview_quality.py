@@ -23,16 +23,22 @@ RIG_PACKAGE = "/Game/Developers/SZA/VPStage/LED/YY_LED_Rig"
 TOOLS_MENU = "LevelEditor.MainMenu.Tools"
 MENU_NAME = "VPRehearsalPreviewQuality"
 AA_OPTIONS = {"关闭": 0, "FXAA": 1, "TAA": 2, "TSR": 4}
-# Keep both dimensions integral at 2.35:1 so CineCapture's resize matches the UI.
-MONITOR_WIDTHS = (470, 658, 940, 1269, 1598)
-LEGACY_WIDTHS = dict(zip((480, 640, 960, 1280, 1600), MONITOR_WIDTHS))
+# ALEXA 35 full gate in hundredths of a millimetre. Even pixel dimensions
+# keep CineCapture within its 0.001 aspect tolerance after integer truncation.
+GATE_WIDTH, GATE_HEIGHT = 2799, 1922
+MONITOR_WIDTHS = (472, 670, 938, 1270, 1602)
+LEGACY_WIDTHS = {
+    old: current
+    for widths in ((480, 640, 960, 1280, 1600), (470, 658, 940, 1269, 1598))
+    for old, current in zip(widths, MONITOR_WIDTHS)
+}
 
 _panel = None
 _restore_callback = None
 
 
 def _monitor_height(width):
-    return width * 20 // 47
+    return width * GATE_HEIGHT // GATE_WIDTH
 
 
 @dataclass(frozen=True)
@@ -60,9 +66,9 @@ class PreviewSettings:
 
 
 PRESETS = {
-    "流畅": PreviewSettings(65, "TAA", 16, 470),
-    "均衡": PreviewSettings(80, "TAA", 25, 940),
-    "清晰": PreviewSettings(100, "TSR", 30, 1269),
+    "流畅": PreviewSettings(65, "TAA", 16, MONITOR_WIDTHS[0]),
+    "均衡": PreviewSettings(80, "TAA", 25, MONITOR_WIDTHS[2]),
+    "清晰": PreviewSettings(100, "TSR", 30, MONITOR_WIDTHS[3]),
 }
 
 
@@ -188,7 +194,10 @@ class PreviewPanel:
         self.headset = self._number("头显渲染比例 (%)", 50, 120)
         self.aa = self._choice("头显抗锯齿", tuple(AA_OPTIONS))
         self.wall = self._number("弧屏预览比例 (%)", 10, 35)
-        self.monitor = self._choice("手持监视器分辨率 (2.35:1)", tuple(self._monitor_label(w) for w in MONITOR_WIDTHS))
+        self.monitor = self._choice(
+            f"手持监视器分辨率 · ALEXA 35 ({GATE_WIDTH / GATE_HEIGHT:.4f}:1)",
+            tuple(self._monitor_label(w) for w in MONITOR_WIDTHS),
+        )
 
         actions = self._row()
         self._button(actions, "应用", self.apply)
@@ -364,6 +373,7 @@ class PreviewPanel:
 
     @staticmethod
     def _monitor_label(width):
+        width = LEGACY_WIDTHS.get(width, width)
         return f"{width} × {_monitor_height(width)}"
 
     def _set_input_values(self, settings):
