@@ -23,13 +23,21 @@ RIG_PACKAGE = "/Game/Developers/SZA/VPStage/LED/YY_LED_Rig"
 TOOLS_MENU = "LevelEditor.MainMenu.Tools"
 MENU_NAME = "VPRehearsalPreviewQuality"
 AA_OPTIONS = {"关闭": 0, "FXAA": 1, "TAA": 2, "TSR": 4}
-# ALEXA 35 full gate in hundredths of a millimetre. Even pixel dimensions
-# keep CineCapture within its 0.001 aspect tolerance after integer truncation.
+# UE's CineCamera already de-squeezes this full gate. Match its output,
+# keeping the entire image behind the 2.39 framing guides on the monitor.
 GATE_WIDTH, GATE_HEIGHT = 2799, 1922
-MONITOR_WIDTHS = (472, 670, 938, 1270, 1602)
+SQUEEZE = 1.5
+MONITOR_ASPECT = GATE_WIDTH * SQUEEZE / GATE_HEIGHT
+# Even dimensions after CineCapture's truncation, within 0.001 of its aspect
+# ratio and near the pixel budget of each previous quality level.
+MONITOR_WIDTHS = (568, 826, 1158, 1560, 1966)
 LEGACY_WIDTHS = {
     old: current
-    for widths in ((480, 640, 960, 1280, 1600), (470, 658, 940, 1269, 1598))
+    for widths in (
+        (480, 640, 960, 1280, 1600),
+        (470, 658, 940, 1269, 1598),
+        (472, 670, 938, 1270, 1602),
+    )
     for old, current in zip(widths, MONITOR_WIDTHS)
 }
 
@@ -38,7 +46,7 @@ _restore_callback = None
 
 
 def _monitor_height(width):
-    return width * GATE_HEIGHT // GATE_WIDTH
+    return int(width / MONITOR_ASPECT)
 
 
 @dataclass(frozen=True)
@@ -195,9 +203,13 @@ class PreviewPanel:
         self.aa = self._choice("头显抗锯齿", tuple(AA_OPTIONS))
         self.wall = self._number("弧屏预览比例 (%)", 10, 35)
         self.monitor = self._choice(
-            f"手持监视器分辨率 · ALEXA 35 ({GATE_WIDTH / GATE_HEIGHT:.4f}:1)",
+            f"手持监视器 · {SQUEEZE}× 还原 ({MONITOR_ASPECT:.4f}:1)",
             tuple(self._monitor_label(w) for w in MONITOR_WIDTHS),
         )
+
+        guides = self._text("上下灰色遮幅之间为 2.39:1 成片范围，导出保留完整画面。", size=10)
+        guides.set_auto_wrap_text(True)
+        self._add(guides, 8)
 
         actions = self._row()
         self._button(actions, "应用", self.apply)
