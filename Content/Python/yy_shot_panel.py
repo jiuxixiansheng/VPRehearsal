@@ -94,7 +94,19 @@ class ShotPanel:
         body = unreal.new_object(unreal.VerticalBox, outer=host)
         host.add_child(body).set_padding(unreal.Margin(16, 12, 16, 18))
         _text(body, TITLE, 18, bottom=5)
-        _text(body, "实验室   /   YY_LED_ContentRenderOrigin    ·    相对 VP_ContentRoot    ·    X   Y   Z", 10, _MUTED, 6)
+        _text(body, "VR 出生坐标（米）", 13, bottom=4)
+        _text(body, "原点距弧屏中央 11 米。按俯视图方向，+X 向左，+Y 向下靠近弧屏。", 10, _MUTED, 6)
+        spawn = _actions(body)
+        _text(spawn, "X", 11, _ACCENT)
+        self.entry_x = _field(spawn, "左右", 86)
+        _text(spawn, "Y", 11, _ACCENT)
+        self.entry_y = _field(spawn, "前后", 86)
+        self.button(spawn, "应用出生点", lambda: self.sync_entry(apply=True), "下次从默认 Player Start 进入 VR 时生效，保留高度和朝向", _ACCENT)
+        self.button(spawn, "读取当前", self.sync_entry, "读取场景中现有出生点的俯视图坐标")
+        self.button(spawn, "填入原点", lambda: self.fill_entry(0, 0), "填入 X 0、Y 0，点击应用后才会移动出生点")
+        self.entry_status = _text(body, "", 10, _MUTED, 10).get_path_name()
+        self.sync_entry()
+        _text(body, "虚拟弧屏   /   YY_LED_ContentRenderOrigin    ·    相对 VP_ContentRoot    ·    X   Y   Z", 10, _MUTED, 6)
         self.current = _text(body, "", 11, _ACCENT, 10).get_path_name()
         row = _actions(body)
         _text(row, "场号", 11)
@@ -145,6 +157,29 @@ class ShotPanel:
         label = _get(self.status)
         label.set_text(value)
         label.set_color_and_opacity(_color(_WARNING if warning else _ACCENT))
+
+    def fill_entry(self, x, y):
+        for path, value in ((self.entry_x, x), (self.entry_y, y)):
+            _get(path).set_text(f"{value:.2f}" if abs(value) >= .005 else "0.00")
+        label = _get(self.entry_status)
+        label.set_text("点击「应用出生点」后，下次 VR 预演从这里进入。")
+        label.set_color_and_opacity(_color(_MUTED))
+
+    def sync_entry(self, apply=False):
+        label = _get(self.entry_status)
+        try:
+            if apply:
+                xy = shots.set_entry_xy(_get(self.entry_x).get_text(), _get(self.entry_y).get_text())
+            else:
+                xy = shots.entry_xy()
+            self.fill_entry(*xy)
+            position = f"当前出生点    X  {_get(self.entry_x).get_text()}    Y  {_get(self.entry_y).get_text()}    ·    "
+            label.set_text(position + ("已应用，保存 YY_LED_Content 可保留设置。"
+                                       if apply else "右手摄影机仍跟随手柄。"))
+            label.set_color_and_opacity(_color(_ACCENT if apply else _MUTED))
+        except Exception as exc:
+            label.set_text(str(exc))
+            label.set_color_and_opacity(_color(_WARNING))
 
     def run(self, callback):
         try:
@@ -349,7 +384,7 @@ def register_menu():
     menus.remove_entry(MENU, "VPRehearsal", ENTRY)
     entry = unreal.ToolMenuEntry(name=ENTRY, type=unreal.MultiBlockType.MENU_ENTRY)
     entry.set_label(TITLE)
-    entry.set_tool_tip("按场号和镜号保存及切换实验室弧屏变换，导入或导出 Excel")
+    entry.set_tool_tip("设置 VR 出生坐标，按场号和镜号切换弧屏变换，导入或导出 Excel")
     entry.set_string_command(unreal.ToolMenuStringCommandType.PYTHON, "",
                              "import yy_shot_panel; yy_shot_panel.open_panel()")
     menu.add_menu_entry("VPRehearsal", entry)

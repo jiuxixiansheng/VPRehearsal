@@ -20,6 +20,7 @@ DIRECTORY = Path(unreal.Paths.convert_relative_path_to_full(
 ORIGIN = "YY_LED_ContentRenderOrigin"
 PARENT = "VP_ContentRoot"
 _MAP = "/Game/VprodProject/Maps/Preview/YuYan_Total.YuYan_Total"
+_PLAN = "/Game/Developers/SZA/VPStage/LED/Monitor/M_YY_StudioPlan"
 
 
 def _number(text):
@@ -116,6 +117,80 @@ def _origin():
 
 def select_origin():
     unreal.get_editor_subsystem(unreal.EditorActorSubsystem).set_selected_level_actors([_origin()])
+
+
+def _entry_context():
+    lab = _origin()
+    world = lab.get_world()
+    starts = [a for a in unreal.GameplayStatics.get_all_actors_of_class(world, unreal.PlayerStart)
+              if a.actor_has_tag("YYKey:EntryPlayerStart")]
+    if len(starts) != 1:
+        raise ValueError("需要唯一带有 YYKey:EntryPlayerStart 标签的出生点。")
+    root = starts[0].root_component
+    if root.get_attach_parent() != lab.root_component or root.get_editor_property("absolute_location"):
+        raise ValueError("请将出生点直接挂在虚拟弧屏下，并使用相对位置。")
+    screens = [a for a in unreal.GameplayStatics.get_all_actors_of_class(world, unreal.DisplayClusterRootActor)
+               if a.get_actor_label() == "YY_LED_Screen"]
+    if len(screens) != 1:
+        raise ValueError("请确认已加载摄影棚弧屏 YY_LED_Screen。")
+    # Both the live plan and the exported TopView use this same material parameter.
+    plan = unreal.load_asset(_PLAN)
+    library = unreal.MaterialEditingLibrary
+    if not plan or "PlanOriginCm" not in map(str, library.get_vector_parameter_names(plan)):
+        raise ValueError("请更新 M_YY_StudioPlan，缺少俯视图原点 PlanOriginCm。")
+    origin = library.get_material_default_vector_parameter_value(plan, "PlanOriginCm")
+    return lab, starts[0], screens[0].get_actor_transform(), origin
+
+
+def _drawing_xy(studio, origin, relative):
+    p = studio.transform_location(relative)
+    return (origin.r - p.x) / 100.0, (p.y - origin.g) / 100.0
+
+
+def entry_xy():
+    _, start, studio, origin = _entry_context()
+    return _drawing_xy(studio, origin, start.root_component.relative_location)
+
+
+def _metres(value, axis):
+    try:
+        number = float(str(value).strip().replace("−", "-"))
+    except ValueError:
+        number = math.nan
+    if not math.isfinite(number) or not math.isfinite(number * 100.0):
+        raise ValueError(f"{axis} 请输入有效的米数，可填负数或小数。")
+    return number
+
+
+def set_entry_xy(x, y):
+    """Invert the CAM card in the studio, then use the same local point under the virtual wall."""
+    x, y = _metres(x, "X"), _metres(y, "Y")
+    lab, start, studio, origin = _entry_context()
+    root = start.root_component
+    before = root.relative_location
+    point = unreal.Vector(origin.r - 100.0 * x, origin.g + 100.0 * y, studio.transform_location(before).z)
+    relative = studio.inverse_transform_location(point)
+    relative.z = before.z
+    floors = [c for a in lab.get_attached_actors() if isinstance(a, unreal.NavMeshBoundsVolume)
+              for c in a.get_components_by_class(unreal.StaticMeshComponent)
+              if c.component_has_tag("YYTeleportSurface") and c.static_mesh]
+    if len(floors) != 1:
+        raise ValueError("请检查虚拟弧屏下的传送地面及 YYTeleportSurface 标签。")
+    floor = floors[0]
+    local = floor.get_world_transform().inverse_transform_location(lab.get_actor_transform().transform_location(relative))
+    bounds = floor.static_mesh.get_bounding_box()
+    if not (bounds.min.x <= local.x <= bounds.max.x and bounds.min.y <= local.y <= bounds.max.y):
+        raise ValueError("坐标超出弧屏传送地面，出生点未更改。")
+    if (relative - before).length() > 0.001:
+        with unreal.ScopedEditorTransaction("设置 VR 出生坐标"):
+            start.modify()
+            root.modify()
+            start.set_actor_relative_location(relative, False, True)
+            if (root.relative_location - relative).length() > 0.001:
+                start.set_actor_relative_location(before, False, True)
+                raise RuntimeError("出生点移动失败，请检查 YY_LED_Content 是否可编辑。")
+        unreal.get_editor_subsystem(unreal.LevelEditorSubsystem).editor_invalidate_viewports()
+    return _drawing_xy(studio, origin, root.relative_location)
 
 
 def capture(scene, shot):
